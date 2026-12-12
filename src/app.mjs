@@ -197,6 +197,12 @@ function createModel(ctx) {
     }
   }
 
+  // Pinned chats you look at (or leave) stop being bold: only pins are tracked, to keep prefs small.
+  function markPinsSeen(ids) {
+    const pinned = (ids || []).filter(id => id && actions.isPinned(id))
+    if (pinned.length) setPrefs(C.markChatsSeen(state.prefs, pinned, nowSec()))
+  }
+
   // Pinned chats come from Hermes itself (the same pins the classic Chats list shows), read from
   // each agent's saved history without starting its backend.
   let pinsBusy = false
@@ -220,6 +226,8 @@ function createModel(ctx) {
       await Promise.all([worker(), worker(), worker(), worker()])
       if (disposed) return
       set({ hostPins: found })
+      // The chat on screen is being read: its new messages don't count as unread.
+      markPinsSeen([state.focused])
       // Forget the pins/unpins Hermes has now caught up with; keep the rest.
       const base = C.adoptNewerPinEdits(state.prefs, storedPrefs())
       const settled = C.settlePinEdits(base.pinEdits, found, read, nowSec())
@@ -342,6 +350,8 @@ function createModel(ctx) {
       const agent = agentByKey(key)
       if (!agent) return
       if (agent.canonicalId) return openSession(agent, agent.canonicalId)
+      // No main chat: its newest chat. Wait for the list the first time, rather than opening a blank chat.
+      if (!state.sessions[key]?.rows?.length) await loadSessions(key)
       const latest = state.sessions[key]?.rows?.[0]
       if (latest) return openSession(agent, latest.id)
       return actions.newChat(key)
@@ -397,8 +407,9 @@ function createModel(ctx) {
       if (edit && state.prefs.sort !== 'manual') setPrefs({ ...state.prefs, sort: 'manual' })
       set({ edit, menu: null })
     },
-    markAllRead: () => setPrefs(C.markSeen(state.prefs, state.agents.map(a => a.key), nowSec())),
-    markAgentRead: key => setPrefs(C.markSeen(state.prefs, [key], nowSec())),
+    markAllRead: () => setPrefs(C.markChatsSeen(C.markSeen(state.prefs, state.agents.map(a => a.key), nowSec()), actions.pinnedChats().map(c => c.sessionId), nowSec())),
+    markAgentRead: key => setPrefs(C.markChatsSeen(C.markSeen(state.prefs, [key], nowSec()), actions.pinnedChats().filter(c => c.agentKey === key).map(c => c.sessionId), nowSec())),
+    isChatUnread: (pin, focused) => pin.sessionId !== focused && C.isChatUnread(pin, state.prefs),
     go(path) {
       set({ menu: null })
       try {
@@ -539,7 +550,11 @@ function createModel(ctx) {
     every(() => void refreshInbox(), 180000)
     every(() => void refreshPins(), 120000)
     every(() => state.selected && void loadSessions(state.selected), 30000)
-    listen(host?.state?.focusedStoredSessionId, id => set({ focused: id ?? null }))
+    listen(host?.state?.focusedStoredSessionId, id => {
+      const prev = state.focused
+      set({ focused: id ?? null })
+      markPinsSeen([prev, id])
+    })
     listen(host?.state?.profile, p => {
       set({ windowProfile: p })
       void refreshRoster()
@@ -1059,10 +1074,11 @@ function PinnedChatRow({ m, s, chat, index, count, dnd, nextId }) {
   const agent = s.agents.find(a => a.key === chat.agentKey)
   if (!agent) return null
   const on = s.focused === chat.sessionId
+  const unread = m.isChatUnread(chat, s.focused)
   if (s.rail && s.railCollapsed)
     // The folded menu: a chip with the chat's first words and a small avatar for whose chat it is.
     return el('div', { className: 'hgt-agentwrap' },
-      els('button', { type: 'button', className: cx('hgt-agent hgt-pchip', on && 'is-selected'), title: `${chat.title || 'Untitled chat'} · ${agent.name}`, 'aria-label': `${chat.title || 'Untitled chat'}, ${agent.name}`, onClick: () => m.openPinned(chat) }, [
+      els('button', { type: 'button', className: cx('hgt-agent hgt-pchip', on && 'is-selected', unread && 'is-unread'), title: `${chat.title || 'Untitled chat'} · ${agent.name}`, 'aria-label': `${chat.title || 'Untitled chat'}, ${agent.name}`, onClick: () => m.openPinned(chat) }, [
         jsx(Avatar, { key: 'a', agent, src: s.avatars[agent.key], size: 14 }),
         el('span', { key: 't', className: 'hgt-pchip-t', 'aria-hidden': true }, chat.title || 'Untitled')
       ]))
@@ -1074,7 +1090,7 @@ function PinnedChatRow({ m, s, chat, index, count, dnd, nextId }) {
     onDrop: dnd.drop('pinnedChat', chat.sessionId, null, nextId),
     onDragEnd: dnd.end
   }, [
-    els('button', { key: 'b', type: 'button', className: cx('hgt-agent hgt-pchat', on && 'is-selected'), title: `${chat.title} · ${agent.name}`, onClick: () => !s.edit && m.openPinned(chat) }, [
+    els('button', { key: 'b', type: 'button', className: cx('hgt-agent hgt-pchat', on && 'is-selected', unread && 'is-unread'), title: `${chat.title} · ${agent.name}${unread ? ' · new' : ''}`, onClick: () => !s.edit && m.openPinned(chat) }, [
       s.edit ? el('span', { key: 'g', className: 'hgt-grip' }, jsx(Icon, { name: 'grip', size: 12 })) : null,
       jsx(Avatar, { key: 'a', agent, src: s.avatars[agent.key], size: s.rail ? 14 : 18 }),
       // Pinned chats stay one compact line in every density; the agent's avatar (and the tooltip) say whose chat it is.
@@ -1156,10 +1172,11 @@ function AgentList({ m, s }) {
 function ChatRow({ m, s, agent, row, compact = false }) {
   const pinned = m.isPinned(row.id)
   const on = s.focused === row.id
+  const unread = compact && m.isChatUnread({ sessionId: row.id, agentKey: agent.key, at: row.startedAt }, s.focused)
   const live = s.sessionLive[agent.key]?.[row.id]
   const Dot = SDK.SessionStatusDot
   return els('div', { className: 'hgt-chatwrap' }, [
-    els('button', { key: 'b', type: 'button', className: cx('hgt-chat', compact && 'is-compact', on && 'is-selected'), onClick: () => m.openChat(agent.key, row.id), title: row.title }, [
+    els('button', { key: 'b', type: 'button', className: cx('hgt-chat', compact && 'is-compact', on && 'is-selected', unread && 'is-unread'), onClick: () => m.openChat(agent.key, row.id), title: row.title }, [
       Dot ? el('span', { key: 'd', className: 'hgt-chatdot' }, jsx(Dot, { storedSessionId: row.id })) : null,
       // Pinned chats: one line, the title and its age, so they don't crowd the agent's other chats.
       compact ? el('span', { key: 't', className: 'hgt-name hgt-normal hgt-chattitle' }, row.title) : null,
@@ -1449,6 +1466,7 @@ ${P} .hgt-chat{min-height:var(--portal-sidebar-chat-row,40px);border-radius:var(
 ${P} .hgt-chat:hover{background:none;box-shadow:inset 0 0 0 var(--portal-sidebar-row-hover-rule-width,1px) var(--portal-sidebar-row-hover-rule,var(--portal-stroke-hairline))}
 ${P} .hgt-chat.is-selected{background:var(--portal-sidebar-row-selected)}
 ${P} .hgt-chat.is-compact{min-height:28px;padding:2px 8px}
+${P} .hgt-chat.is-unread .hgt-name{font-weight:700}
 ${P} .hgt-chatage{font:var(--portal-sidebar-caption,11px)/1.3 var(--portal-font-signal,inherit);color:var(--portal-text-quaternary)}
 ${P} .hgt-chat .hgt-name{font-weight:var(--portal-sidebar-row-weight,500);color:var(--portal-sidebar-chat-ink,inherit)}
 ${P} .hgt-chat.is-selected .hgt-name{font-weight:600;color:var(--portal-sidebar-row-selected-ink,inherit)}
@@ -1487,7 +1505,8 @@ ${R}.is-collapsed .hgt-top,${R}.is-collapsed .hgt-searchrow,${R}.is-collapsed .h
 ${R}.is-collapsed .hgt-agent{justify-content:center;padding:6px 0}
 ${R}.is-collapsed .hgt-scroll{padding-top:6px}
 ${R} .hgt-agent.hgt-pchat{padding:3px 6px;gap:6px;min-height:0}
-${R} .hgt-pchat .hgt-name{font-size:12px;font-weight:400}
+${R} .hgt-agent.hgt-pchat .hgt-name{font-size:12.5px;font-weight:500;color:var(--portal-text-primary,inherit)}
+${R} .hgt-agent.hgt-pchat.is-unread .hgt-name,${R} .hgt-pchip.is-unread .hgt-pchip-t{font-weight:700;color:var(--portal-text-primary,inherit)}
 ${R} .hgt-section[aria-label="Pinned chats"] .hgt-agentwrap{margin-bottom:0}
 ${R}.is-collapsed .hgt-pchip{flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:5px 2px}
 ${R} .hgt-pchip-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;width:100%;text-align:center;font-size:9.5px;line-height:11px;color:var(--portal-text-secondary,inherit);word-break:break-word}
@@ -1639,6 +1658,7 @@ const CSS = `
 .hgt-chat:hover{background:var(--ui-row-hover-background)}
 .hgt-chat.is-selected{background:var(--ui-row-active-background,var(--ui-selection-background))}
 .hgt-chat.is-compact{padding-block:3px}
+.hgt-root .hgt-chat.is-unread .hgt-name,.hgt-root .hgt-pchat.is-unread .hgt-name{font-weight:700}
 .hgt-chattitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hgt-chatage{flex:none;font-size:11px;color:var(--ui-text-tertiary)}
 .hgt-chatdot{display:grid;place-items:center;width:10px;flex:none}
@@ -1652,7 +1672,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.7',
+  version: '0.3.8',
   defaultEnabled: true,
   register(ctx) {
     try {

@@ -56,7 +56,9 @@ export function defaultPrefs(now = 0) {
     apps: [],
     tuckNav: true,
     tuckTabs: true,
-    seen: {}
+    seen: {},
+    // Pinned chats: when each was last looked at (session id -> seconds), for bold unread pins.
+    seenChats: {}
   }
 }
 
@@ -87,6 +89,7 @@ export function normalizePrefs(raw, now = 0) {
   }
   const seen = {}
   if (isRecord(raw.seen)) for (const [k, v] of Object.entries(raw.seen)) if (parseAgentKey(k) && Number.isFinite(v)) seen[k] = v
+  const chatsSeenAt = normalizeSeenChats(raw.seenChats)
   return {
     version: 1,
     installedAt: Number.isFinite(raw.installedAt) ? raw.installedAt : now,
@@ -112,7 +115,8 @@ export function normalizePrefs(raw, now = 0) {
     apps: normalizeApps(raw.apps),
     tuckNav: raw.tuckNav !== false,
     tuckTabs: raw.tuckTabs !== false,
-    seen
+    seen,
+    seenChats: chatsSeenAt
   }
 }
 
@@ -367,6 +371,33 @@ export function refreshPinnedTitles(prefs, agentKeyValue, sessions) {
   return changed ? { ...prefs, pinnedChats } : prefs
 }
 
+const MAX_SEEN_CHATS = 300
+
+/** Session id -> seconds, newest kept when there are too many. */
+function normalizeSeenChats(raw) {
+  if (!isRecord(raw)) return {}
+  const entries = Object.entries(raw).filter(([k, v]) => typeof k === 'string' && k && k.length <= 200 && Number.isFinite(v))
+  entries.sort((x, y) => y[1] - x[1])
+  return Object.fromEntries(entries.slice(0, MAX_SEEN_CHATS))
+}
+
+/** Record that these chats were looked at now. */
+export const markChatsSeen = (prefs, ids, now) => {
+  const list = (Array.isArray(ids) ? ids : []).filter(id => typeof id === 'string' && id)
+  if (!list.length) return prefs
+  return { ...prefs, seenChats: normalizeSeenChats({ ...prefs.seenChats, ...Object.fromEntries(list.map(id => [id, now])) }) }
+}
+
+/** A pinned chat has news when it was active after you last looked at it. A pin never looked at
+ *  here counts from when its agent was last marked read (or Agent Deck was installed), so
+ *  installing doesn't make every pin bold. */
+export function isChatUnread(pin, prefs) {
+  const at = finite(pin?.at)
+  if (!at) return false
+  const seen = prefs?.seenChats?.[pin.sessionId] ?? prefs?.seen?.[pin.agentKey] ?? prefs?.installedAt ?? 0
+  return at > seen
+}
+
 export const markSeen = (prefs, keys, now) => {
   const seen = { ...prefs.seen }
   for (const k of keys) if (parseAgentKey(k)) seen[k] = now
@@ -520,11 +551,11 @@ export function mergePins(hostPins, saved) {
   for (const c of order) {
     const p = byId.get(c.sessionId)
     if (!p) continue
-    out.push({ sessionId: p.sessionId, agentKey: p.agentKey, title: p.title || c.title })
+    out.push({ sessionId: p.sessionId, agentKey: p.agentKey, title: p.title || c.title, at: p.at ?? null })
     byId.delete(c.sessionId)
   }
   const rest = [...byId.values()].sort((x, y) => (y.at ?? 0) - (x.at ?? 0))
-  for (const p of rest) out.push({ sessionId: p.sessionId, agentKey: p.agentKey, title: p.title })
+  for (const p of rest) out.push({ sessionId: p.sessionId, agentKey: p.agentKey, title: p.title, at: p.at ?? null })
   return out
 }
 

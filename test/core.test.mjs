@@ -352,3 +352,20 @@ test('the agent list goes into the left menu by default, and can stay in the pan
   assert.equal(C.defaultPrefs(0).agentsInRail, true)
   assert.equal(C.normalizePrefs({ version: 1, agentsInRail: false }, 0).agentsInRail, false)
 })
+
+test('pinned chats are unread when active after you last looked', () => {
+  const base = { ...C.defaultPrefs(100), seen: {}, seenChats: {} }
+  const agentKey = K('omh')
+  const pin = { sessionId: 's1', agentKey, at: 150 }
+  assert.equal(C.isChatUnread(pin, base), true) // active after install
+  assert.equal(C.isChatUnread({ ...pin, at: 90 }, base), false) // older than install
+  assert.equal(C.isChatUnread({ ...pin, at: null }, base), false)
+  const looked = C.markChatsSeen(base, ['s1'], 200)
+  assert.equal(C.isChatUnread(pin, looked), false)
+  assert.equal(C.isChatUnread({ ...pin, at: 250 }, looked), true)
+  // Agent marked read counts for pins never looked at individually.
+  assert.equal(C.isChatUnread(pin, { ...base, seen: { [agentKey]: 160 } }), false)
+  // Stored values survive normalize; junk is dropped.
+  const n = C.normalizePrefs({ version: 1, seenChats: { s1: 200, s2: 'x', '': 5 } }, 0)
+  assert.deepEqual(n.seenChats, { s1: 200 })
+})
