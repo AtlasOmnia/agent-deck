@@ -10,17 +10,17 @@ Hermes Market, Library, Routines, Settings) live in one **Go-To** menu, and plug
 
 In the **redesigned interface** the agent list sits in the app's own left menu and is drawn in the
 redesign's style. The menu's own buttons (Chats, Agents, Hermes Market, Inbox) move into Go-To, so
-the menu holds just search and the agents; Go-To and Apps head the chats column beside it. Folding the
-menu leaves just the agents' avatars. In the **classic** interface Agent Deck is the sidebar, with the agents and an agent's chats side by side.
+the menu holds just search, your pinned chats and the agents; Go-To and Apps head the chats column
+beside it. Folding the menu leaves the pinned chats as small titled chips and the agents' avatars. In the **classic** interface Agent Deck is the sidebar, with the agents and an agent's chats side by side.
 
-![Agent Deck in the redesigned interface: agents in the left menu, the selected agent's chats, and the conversation](docs/images/overview-redesign.png)
+![Agent Deck in the redesigned interface: pinned chats and agents in the left menu, the selected agent's chats with Go-To and Apps on top, and the conversation](docs/images/overview-redesign.png)
 
 <sub>Screenshots show made-up sample agents and chats, rendered by the real plugin in a test
 copy of Hermes (redesign) or by `npm run demo` (classic). "Example Plugin" is a stand-in page.</sub>
 
 | Go-To menu | Apps menu | Left menu folded |
 | --- | --- | --- |
-| <img src="docs/images/goto-redesign.png" alt="Go-To menu listing All chats, Group chats, Inbox, Manage agents, Connections, Hermes Market, Library, Routines and Settings" width="250"> | <img src="docs/images/apps-redesign.png" alt="Apps menu listing a plugin page, Add this page and Manage plugins" width="250"> | <img src="docs/images/folded-redesign.png" alt="The left menu folded to icons, with the agents shown as avatars" width="250"> |
+| <img src="docs/images/goto-redesign.png" alt="Go-To menu: All chats, Group chats, Inbox, Manage agents, Connections, Hermes Market, Library, Routines and Settings" width="250"> | <img src="docs/images/apps-redesign.png" alt="Apps menu: plugin pages, Add this page and Manage plugins" width="250"> | <img src="docs/images/folded-redesign.png" alt="The left menu folded: pinned chats as small titled chips above the agents' avatars" width="250"> |
 
 **Classic interface:**
 
