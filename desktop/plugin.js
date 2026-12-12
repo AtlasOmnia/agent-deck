@@ -57,6 +57,9 @@ function defaultPrefs(now = 0) {
     appsFromRail: true,
     // Redesign: the agent list sits in the app's left menu, so the window has three columns at most.
     agentsInRail: true,
+    // Redesign: the left menu's own pages (Chats, Agents, Hermes Market, Inbox) move into Go-To while
+    // the agent list is in that menu, so the menu holds just search and the agents.
+    navInGoTo: true,
     apps: [],
     tuckNav: true,
     tuckTabs: true,
@@ -111,6 +114,7 @@ function normalizePrefs(raw, now = 0) {
     pinEditsAt: finite(raw.pinEditsAt) ?? 0,
     appsFromRail: raw.appsFromRail !== false,
     agentsInRail: raw.agentsInRail !== false,
+    navInGoTo: raw.navInGoTo !== false,
     apps: normalizeApps(raw.apps),
     tuckNav: raw.tuckNav !== false,
     tuckTabs: raw.tuckTabs !== false,
@@ -986,6 +990,7 @@ function createModel(ctx) {
     go(path) {
       set({ menu: null })
       try {
+        if (path === 'chats') toChatView()
         if (path === '/' || path === 'chats') host.revealPane?.('sessions')
         if (path !== 'chats') host.navigate(path)
       } catch {}
@@ -1013,6 +1018,7 @@ function createModel(ctx) {
       set({ menu: null })
       try {
         if (document.documentElement.dataset.shell !== 'portal') return host.revealPane?.('hermes-bots:pane')
+        toChatView()
         host.revealPane?.('sessions')
         let tries = 0
         const find = () => {
@@ -1059,6 +1065,17 @@ function createModel(ctx) {
       }
       void refreshInbox()
     }
+  }
+
+  // Redesign: from another page (Market, Library, ...) back to the chats, the way the left menu's own
+  // Chats button does it. That button may be tucked away (Go-To has its job), but it still works.
+  // Pressed only when it is not the current page: on the chats it folds their list instead.
+  function toChatView() {
+    try {
+      if (document.documentElement.dataset.shell !== 'portal') return
+      const button = document.querySelector('[data-slot=global-nav] [data-slot=rail-core] button[data-nav-spot=chat]')
+      if (button && button.getAttribute('aria-current') !== 'page') button.click()
+    } catch {}
   }
 
   // The last place that is not the rail button's own page, so that page can send you back there.
@@ -1397,6 +1414,11 @@ function railPages() {
 }
 const RAIL_TUCK_CSS = `html[data-shell=portal] ${RAIL_PLUGINS} > :not([aria-label="${OWN_RAIL_LABEL}"]):not(:has([aria-label="${OWN_RAIL_LABEL}"])){display:none!important}`
 
+/** Redesign: the left menu's pages (Chats, Agents, Hermes Market, Inbox, Agent Deck's own button)
+ *  leave the menu for Go-To, but only while the agent list is actually in that menu; if it isn't,
+ *  the menu keeps its buttons so there is always a way around. Settings and the foot stay. */
+const RAIL_NAV_CSS = `html[data-shell=portal] [data-slot=global-nav]:has(> .hgt-rail) > :is([data-slot=rail-core],[data-slot=rail-divider],[data-slot=rail-plugins]){display:none!important}`
+
 function AppsMenu({ m, s, style }) {
   const tabs = sidebarTabs()
   const rail = railPages()
@@ -1486,6 +1508,7 @@ function SearchRow({ m, s }) {
         // The redesign has no sidebar tab strip to tuck away.
         portal ? null : els('button', { key: 't3', type: 'button', role: 'switch', 'aria-checked': p.tuckTabs, className: 'hgt-row', onClick: () => m.setPref('tuckTabs', !p.tuckTabs) }, [el('span', { key: 'l' }, 'Open sidebar tabs from Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckTabs && 'is-on') })]),
         portal ? els('button', { key: 't6', type: 'button', role: 'switch', 'aria-checked': p.agentsInRail, className: 'hgt-row', onClick: () => m.setPref('agentsInRail', !p.agentsInRail) }, [el('span', { key: 'l' }, 'Agents in the left menu'), el('span', { key: 'w', className: cx('hgt-switch', p.agentsInRail && 'is-on') })]) : null,
+        portal ? els('button', { key: 't7', type: 'button', role: 'switch', 'aria-checked': p.navInGoTo, className: 'hgt-row', onClick: () => m.setPref('navInGoTo', !p.navInGoTo) }, [el('span', { key: 'l' }, 'Move Chats, Agents, Market, Inbox into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.navInGoTo && 'is-on') })]) : null,
         portal ? els('button', { key: 't5', type: 'button', role: 'switch', 'aria-checked': p.appsFromRail, className: 'hgt-row', onClick: () => m.setPref('appsFromRail', !p.appsFromRail) }, [el('span', { key: 'l' }, 'Move plugin pages into Apps'), el('span', { key: 'w', className: cx('hgt-switch', p.appsFromRail && 'is-on') })]) : null,
         els('button', { key: 't2', type: 'button', role: 'switch', 'aria-checked': p.tuckNav, className: 'hgt-row', onClick: () => m.setPref('tuckNav', !p.tuckNav) }, [el('span', { key: 'l' }, 'Move Library, Routines, Connections into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckNav && 'is-on') })]),
         el('button', { key: 'e', type: 'button', className: 'hgt-row', onClick: () => m.setEdit(true) }, 'Reorder agents and sections…'),
@@ -2189,7 +2212,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.4',
+  version: '0.3.5',
   defaultEnabled: true,
   register(ctx) {
     try {
@@ -2232,20 +2255,25 @@ export default {
     } catch {}
     // Plugin pages leave the redesign's rail for Apps. A page-level style (not inside the pane), so
     // the rail stays tidy while the app's own Chats list is showing too; removed with the plugin.
-    let railStyle = null
-    const syncRail = () => {
-      const want = model.getSnapshot().prefs.appsFromRail
+    const styles = {}
+    const pageStyle = (name, want, css) => {
       try {
-        if (want && !railStyle) {
-          railStyle = document.createElement('style')
-          railStyle.dataset.hgt = 'rail-apps'
-          railStyle.textContent = RAIL_TUCK_CSS
-          document.head.appendChild(railStyle)
-        } else if (!want && railStyle) {
-          railStyle.remove()
-          railStyle = null
+        if (want && !styles[name]) {
+          styles[name] = document.createElement('style')
+          styles[name].dataset.hgt = name
+          styles[name].textContent = css
+          document.head.appendChild(styles[name])
+        } else if (!want && styles[name]) {
+          styles[name].remove()
+          delete styles[name]
         }
       } catch {}
+    }
+    const syncRail = () => {
+      const prefs = model.getSnapshot().prefs
+      pageStyle('rail-apps', prefs.appsFromRail, RAIL_TUCK_CSS)
+      // The left menu's own pages go to Go-To (see RAIL_NAV_CSS).
+      pageStyle('rail-nav', prefs.navInGoTo, RAIL_NAV_CSS)
     }
     syncRail()
     const offRail = model.subscribe(syncRail)
@@ -2253,7 +2281,7 @@ export default {
       offChats()
       offRail()
       chatsDispose?.()
-      railStyle?.remove()
+      for (const node of Object.values(styles)) node.remove()
     })
     // A permanent way back to the agents from anywhere (Go-To > All chats included): an "Agent Deck"
     // button on the redesign's rail (a nav row in classic's Chats list). Its page only brings the

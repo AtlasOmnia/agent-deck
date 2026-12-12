@@ -8,8 +8,9 @@ chats**, then the conversation. Hermes's own places (All chats, Group chats, Inb
 Hermes Market, Library, Routines, Settings) live in one **Go-To** menu, and plugin pages live in an
 **Apps** menu beside it, so the window stays usable in landscape and on small screens.
 
-In the **redesigned interface** the agent list sits in the app's own left menu, under its buttons,
-and is drawn in the redesign's style; Go-To and Apps head the chats column beside it. Folding the
+In the **redesigned interface** the agent list sits in the app's own left menu and is drawn in the
+redesign's style. The menu's own buttons (Chats, Agents, Hermes Market, Inbox) move into Go-To, so
+the menu holds just search and the agents; Go-To and Apps head the chats column beside it. Folding the
 menu leaves just the agents' avatars. In the **classic** interface Agent Deck is the sidebar, with the agents and an agent's chats side by side.
 
 ![Agent Deck in the redesigned interface: agents in the left menu, the selected agent's chats, and the conversation](docs/images/overview-redesign.png)
@@ -50,8 +51,12 @@ copy of Hermes (redesign) or by `npm run demo` (classic). "Example Plugin" is a 
   agents.
 - **Agents in the left menu** (redesign): turn off *Agents in the left menu* in the filter menu
   to put the list in its own column beside the menu instead.
-- **Agent Deck button**: a button in the redesign's left menu (a row in classic's Chats list)
-  brings the agents and chats back from anywhere, including Go-To > *All chats*.
+- **Left menu buttons in Go-To** (redesign): the menu's Chats, Agents, Hermes Market and Inbox
+  buttons (and Agent Deck's own) are hidden while the agents are in the menu; Go-To opens the same
+  places. Clicking any agent brings its chats back from anywhere, including Go-To > *All chats*.
+  Turn off *Move Chats, Agents, Market, Inbox into Go-To* to keep the buttons.
+- **Agent Deck button**: a button in classic's Chats list (and in the redesign's left menu when
+  its buttons are kept) brings the agents and chats back from anywhere.
 - **Filter and view** (funnel button): show All / New / Working / Needs you; sort by
   My order / Recent / A-Z; Compact, Comfortable (default) or Detailed rows.
 - **Go-To** holds Hermes's own places: All chats, Group chats (group and bot-to-bot chats),

@@ -48,6 +48,9 @@ export function defaultPrefs(now = 0) {
     appsFromRail: true,
     // Redesign: the agent list sits in the app's left menu, so the window has three columns at most.
     agentsInRail: true,
+    // Redesign: the left menu's own pages (Chats, Agents, Hermes Market, Inbox) move into Go-To while
+    // the agent list is in that menu, so the menu holds just search and the agents.
+    navInGoTo: true,
     apps: [],
     tuckNav: true,
     tuckTabs: true,
@@ -102,6 +105,7 @@ export function normalizePrefs(raw, now = 0) {
     pinEditsAt: finite(raw.pinEditsAt) ?? 0,
     appsFromRail: raw.appsFromRail !== false,
     agentsInRail: raw.agentsInRail !== false,
+    navInGoTo: raw.navInGoTo !== false,
     apps: normalizeApps(raw.apps),
     tuckNav: raw.tuckNav !== false,
     tuckTabs: raw.tuckTabs !== false,

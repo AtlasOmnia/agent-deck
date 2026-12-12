@@ -316,6 +316,9 @@ test('plugin pages move into Apps by default, and can stay on the rail', () => {
   assert.equal(C.defaultPrefs(0).appsFromRail, true)
   assert.equal(C.normalizePrefs({ version: 1 }, 0).appsFromRail, true)
   assert.equal(C.normalizePrefs({ version: 1, appsFromRail: false }, 0).appsFromRail, false)
+  assert.equal(C.defaultPrefs(0).navInGoTo, true)
+  assert.equal(C.normalizePrefs({ version: 1 }, 0).navInGoTo, true)
+  assert.equal(C.normalizePrefs({ version: 1, navInGoTo: false }, 0).navInGoTo, false)
 })
 
 test('a second copy of the plugin cannot wipe newer pin edits', () => {
