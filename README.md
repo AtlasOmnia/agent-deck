@@ -34,6 +34,7 @@ copy of Hermes (redesign) or by `npm run demo` (classic). "Example Plugin" is a 
 
 - **Agent list**: every agent on the connection, with avatars, a "new activity" dot,
   a working spinner, and a "needs you" marker.
+- **Clicking an agent** starts a blank new chat with it, ready to type, and lists its chats.
 - **Chats column**: the selected agent's card with **Main chat** (one click back to it), New chat,
   Settings, its pinned chats, then its chats grouped Today / Yesterday / This week / Earlier.
   Searchable.
@@ -87,7 +88,7 @@ copy of Hermes (redesign) or by `npm run demo` (classic). "Example Plugin" is a 
   Agent Deck places its agent list there itself. If a Hermes update changes that menu, the list
   falls back to its own column beside the menu.
 - Below 1024 px the redesign shows the chats column as a sheet (*Show chats*). The agents stay in
-  the left menu; clicking one opens its main chat.
+  the left menu; clicking one starts a new chat with it.
 - On a tall, narrow (portrait) window the chats column may need a smaller zoom (about 90%).
 - Hermes itself can only save pin changes for the window's own agent, and can restore an old pin
   when it starts. Agent Deck keeps your pins and unpins as you made them; Hermes's own Chats list

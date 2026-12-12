@@ -336,7 +336,8 @@ function createModel(ctx) {
       set({ selected: key, view: wide ? 'list' : 'agent', chatQuery: '' })
       setPrefs(C.markSeen(state.prefs, [key], nowSec()))
       void loadSessions(key)
-      void actions.openBot(key)
+      // A blank chat with this agent, ready to type; its main chat is one click away on its card.
+      void actions.newChat(key)
       // From the left menu: make sure the agent's chats are on screen.
       if (state.railMounted && !state.agentsOnScreen) {
         try {
@@ -1672,7 +1673,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.8',
+  version: '0.3.9',
   defaultEnabled: true,
   register(ctx) {
     try {
