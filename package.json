@@ -1,6 +1,6 @@
 {
   "name": "agent-deck",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Agent Deck, by Atlas Omnia: an agent-first sidebar plugin for Hermes Agent Desktop",
   "private": true,
   "type": "module",

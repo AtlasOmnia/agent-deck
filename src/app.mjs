@@ -902,6 +902,9 @@ function SearchRow({ m, s }) {
   const portal = usePortal()
   const p = s.prefs
   const filtered = p.show !== 'all' || p.sort !== 'manual'
+  // The left menu (redesign) and the classic list keep their own setting: the menu lists pins by default.
+  const pinsPref = s.rail ? 'pinnedChatsInRail' : 'pinnedChatsInList'
+  const pinsOn = p[pinsPref]
   return els('div', { className: 'hgt-searchrow hgt-rel', ref }, [
     els('label', { key: 's', className: 'hgt-search' }, [jsx(Icon, { key: 'i', name: 'search', size: 14 }), el('input', { key: 'q', value: s.query, placeholder: s.rail ? 'Search' : 'Search agents', 'aria-label': 'Search agents', onChange: e => m.setQuery(e.target.value) })]),
     el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: 'Mark all read', 'aria-label': 'Mark all read', onClick: () => m.markAllRead() }, jsx(Icon, { name: 'checks' })),
@@ -916,7 +919,7 @@ function SearchRow({ m, s }) {
         jsx(Seg, { key: 's3', name: 'density', value: p.density, onPick: v => m.setDensity(v) }),
         el('div', { key: 'x', className: 'hgt-sep' }),
         els('button', { key: 't1', type: 'button', role: 'switch', 'aria-checked': p.twoColumn, className: 'hgt-row', onClick: () => m.setPref('twoColumn', !p.twoColumn) }, [el('span', { key: 'l' }, 'Chats in their own column'), el('span', { key: 'w', className: cx('hgt-switch', p.twoColumn && 'is-on') })]),
-        els('button', { key: 't4', type: 'button', role: 'switch', 'aria-checked': p.pinnedChatsInList, className: 'hgt-row', onClick: () => m.setPref('pinnedChatsInList', !p.pinnedChatsInList) }, [el('span', { key: 'l' }, 'Pinned chats in the agent list'), el('span', { key: 'w', className: cx('hgt-switch', p.pinnedChatsInList && 'is-on') })]),
+        els('button', { key: 't4', type: 'button', role: 'switch', 'aria-checked': pinsOn, className: 'hgt-row', onClick: () => m.setPref(pinsPref, !pinsOn) }, [el('span', { key: 'l' }, 'Pinned chats in the agent list'), el('span', { key: 'w', className: cx('hgt-switch', pinsOn && 'is-on') })]),
         // The redesign has no sidebar tab strip to tuck away.
         portal ? null : els('button', { key: 't3', type: 'button', role: 'switch', 'aria-checked': p.tuckTabs, className: 'hgt-row', onClick: () => m.setPref('tuckTabs', !p.tuckTabs) }, [el('span', { key: 'l' }, 'Open sidebar tabs from Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckTabs && 'is-on') })]),
         portal ? els('button', { key: 't6', type: 'button', role: 'switch', 'aria-checked': p.agentsInRail, className: 'hgt-row', onClick: () => m.setPref('agentsInRail', !p.agentsInRail) }, [el('span', { key: 'l' }, 'Agents in the left menu'), el('span', { key: 'w', className: cx('hgt-switch', p.agentsInRail && 'is-on') })]) : null,
@@ -1056,6 +1059,13 @@ function PinnedChatRow({ m, s, chat, index, count, dnd, nextId }) {
   const agent = s.agents.find(a => a.key === chat.agentKey)
   if (!agent) return null
   const on = s.focused === chat.sessionId
+  if (s.rail && s.railCollapsed)
+    // The folded menu: a chip with the chat's first words and a small avatar for whose chat it is.
+    return el('div', { className: 'hgt-agentwrap' },
+      els('button', { type: 'button', className: cx('hgt-agent hgt-pchip', on && 'is-selected'), title: `${chat.title || 'Untitled chat'} · ${agent.name}`, 'aria-label': `${chat.title || 'Untitled chat'}, ${agent.name}`, onClick: () => m.openPinned(chat) }, [
+        jsx(Avatar, { key: 'a', agent, src: s.avatars[agent.key], size: 14 }),
+        el('span', { key: 't', className: 'hgt-pchip-t', 'aria-hidden': true }, chat.title || 'Untitled')
+      ]))
   return els('div', {
     className: cx('hgt-agentwrap', dnd.markOf('pinnedChat', chat.sessionId) && `drop-${dnd.markOf('pinnedChat', chat.sessionId)}`),
     draggable: true,
@@ -1091,7 +1101,10 @@ function AgentList({ m, s }) {
   const opts = { query: s.query, show: p.show, sort: p.sort, status: s.live, prefs: p }
   const lists = { pinnedAgents: C.viewAgents(pinned, opts), allAgents: C.viewAgents(rest, opts) }
   const q = s.query.trim().toLowerCase()
-  const pinnedChats = p.pinnedChatsInList ? m.pinnedChats().filter(c => s.agents.some(a => a.key === c.agentKey) && (!q || c.title.toLowerCase().includes(q))) : []
+  const showPins = s.rail ? p.pinnedChatsInRail : p.pinnedChatsInList
+  // Folded, the menu has no section heads to reopen a closed section, so the chips always show.
+  const pinsOpen = p.pinnedChatsOpen || (s.rail && s.railCollapsed)
+  const pinnedChats = showPins ? m.pinnedChats().filter(c => s.agents.some(a => a.key === c.agentKey) && (!q || c.title.toLowerCase().includes(q))) : []
   const counts = { pinnedChats: pinnedChats.length, pinnedAgents: lists.pinnedAgents.length, allAgents: lists.allAgents.length }
   if (s.roster.status === 'loading' && !s.agents.length) return el('div', { className: 'hgt-muted hgt-pad' }, 'Loading agents…')
   if (s.roster.status === 'error' && !s.agents.length)
@@ -1099,7 +1112,7 @@ function AgentList({ m, s }) {
   const filterNote = !s.edit && (p.show !== 'all' || p.sort !== 'manual')
     ? el('div', { className: 'hgt-note-line' }, [p.show !== 'all' ? `Showing: ${SEG.show.find(x => x[0] === p.show)[1]}` : '', p.sort !== 'manual' ? `Sorted: ${SEG.sort.find(x => x[0] === p.sort)[1]}` : ''].filter(Boolean).join(' · '))
     : null
-  const sections = p.sectionOrder.filter(id => id !== 'pinnedChats' || p.pinnedChatsInList).map((id, si, order) => {
+  const sections = p.sectionOrder.filter(id => id !== 'pinnedChats' || showPins).map((id, si, order) => {
     if (!counts[id] && !(s.edit && id === 'pinnedAgents')) return null
     const head = els('div', {
       key: 'h',
@@ -1118,7 +1131,7 @@ function AgentList({ m, s }) {
     ])
     let body = null
     if (id === 'pinnedChats') {
-      body = p.pinnedChatsOpen ? pinnedChats.map((chat, i) => jsx(PinnedChatRow, { key: chat.sessionId, m, s, chat, index: i, count: pinnedChats.length, dnd, nextId: pinnedChats[i + 1]?.sessionId ?? null })) : null
+      body = pinsOpen ? pinnedChats.map((chat, i) => jsx(PinnedChatRow, { key: chat.sessionId, m, s, chat, index: i, count: pinnedChats.length, dnd, nextId: pinnedChats[i + 1]?.sessionId ?? null })) : null
     } else {
       const list = lists[id]
       body = list.length
@@ -1468,6 +1481,10 @@ ${R} .hgt-sub{display:none}
 ${R}.is-collapsed .hgt-top,${R}.is-collapsed .hgt-searchrow,${R}.is-collapsed .hgt-sechead,${R}.is-collapsed .hgt-meta,${R}.is-collapsed .hgt-right,${R}.is-collapsed .hgt-note-line,${R}.is-collapsed .hgt-editbar{display:none}
 ${R}.is-collapsed .hgt-agent{justify-content:center;padding:6px 0}
 ${R}.is-collapsed .hgt-scroll{padding-top:6px}
+${R}.is-collapsed .hgt-pchip{flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:5px 2px}
+${R} .hgt-pchip-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;width:100%;text-align:center;font-size:9.5px;line-height:11px;color:var(--portal-text-secondary,inherit);word-break:break-word}
+${R} .hgt-pchip.is-selected .hgt-pchip-t{color:inherit}
+${R}.is-collapsed .hgt-section[aria-label="Pinned chats"]{margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid var(--portal-stroke-divider,var(--ui-border,rgba(127,127,127,.25)))}
 html[data-shell=portal] .hgt-chatsonly .hgt-scroll{padding-top:2px}
 html[data-shell=portal] .hgt-chatsonly .hgt-top{padding:10px var(--portal-sidebar-gutter,8px) 8px}
 html[data-shell=portal] .hgt-chatsonly .hgt-top > div{flex:1;min-width:0}
@@ -1624,7 +1641,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.5',
+  version: '0.3.6',
   defaultEnabled: true,
   register(ctx) {
     try {
