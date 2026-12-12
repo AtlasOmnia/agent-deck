@@ -48,8 +48,8 @@ function defaultPrefs(now = 0) {
     show: 'all',
     sort: 'manual',
     pinnedChatsOpen: true,
-    // Concept C: the agent column lists agents only; each agent's pins sit above its own chats.
-    pinnedChatsInList: false,
+    // Every pinned chat is also listed above the agents (classic); switch off in the filter menu.
+    pinnedChatsInList: true,
     // Redesign: every pinned chat is listed above All agents in the left menu.
     pinnedChatsInRail: true,
     // Pins and unpins made here that Hermes has not confirmed yet (see applyPinEdits).
@@ -111,7 +111,7 @@ function normalizePrefs(raw, now = 0) {
     show: pick(raw.show, SHOWS, base.show),
     sort: pick(raw.sort, SORTS, base.sort),
     pinnedChatsOpen: raw.pinnedChatsOpen !== false,
-    pinnedChatsInList: raw.pinnedChatsInList === true,
+    pinnedChatsInList: raw.pinnedChatsInList !== false,
     pinnedChatsInRail: raw.pinnedChatsInRail !== false,
     pinEdits: normalizePinEdits(raw.pinEdits),
     pinEditsAt: finite(raw.pinEditsAt) ?? 0,
@@ -1667,7 +1667,7 @@ function PinnedChatRow({ m, s, chat, index, count, dnd, nextId }) {
   }, [
     els('button', { key: 'b', type: 'button', className: cx('hgt-agent hgt-pchat', on && 'is-selected'), title: `${chat.title} · ${agent.name}`, onClick: () => !s.edit && m.openPinned(chat) }, [
       s.edit ? el('span', { key: 'g', className: 'hgt-grip' }, jsx(Icon, { name: 'grip', size: 12 })) : null,
-      jsx(Avatar, { key: 'a', agent, src: s.avatars[agent.key], size: 18 }),
+      jsx(Avatar, { key: 'a', agent, src: s.avatars[agent.key], size: s.rail ? 14 : 18 }),
       // Pinned chats stay one compact line in every density; the agent's avatar (and the tooltip) say whose chat it is.
       els('span', { key: 'm', className: 'hgt-meta' }, [el('span', { key: 't', className: 'hgt-name hgt-normal' }, chat.title || 'Untitled chat')])
     ]),
@@ -1744,15 +1744,18 @@ function AgentList({ m, s }) {
 
 // ── one agent: bot card + chats ──────────────────────────────────────────────
 
-function ChatRow({ m, s, agent, row }) {
+function ChatRow({ m, s, agent, row, compact = false }) {
   const pinned = m.isPinned(row.id)
   const on = s.focused === row.id
   const live = s.sessionLive[agent.key]?.[row.id]
   const Dot = SDK.SessionStatusDot
   return els('div', { className: 'hgt-chatwrap' }, [
-    els('button', { key: 'b', type: 'button', className: cx('hgt-chat', on && 'is-selected'), onClick: () => m.openChat(agent.key, row.id), title: row.title }, [
+    els('button', { key: 'b', type: 'button', className: cx('hgt-chat', compact && 'is-compact', on && 'is-selected'), onClick: () => m.openChat(agent.key, row.id), title: row.title }, [
       Dot ? el('span', { key: 'd', className: 'hgt-chatdot' }, jsx(Dot, { storedSessionId: row.id })) : null,
-      els('span', { key: 'm', className: 'hgt-meta' }, [
+      // Pinned chats: one line, the title and its age, so they don't crowd the agent's other chats.
+      compact ? el('span', { key: 't', className: 'hgt-name hgt-normal hgt-chattitle' }, row.title) : null,
+      compact ? el('span', { key: 'a', className: 'hgt-chatage' }, live === 'needs' ? 'Needs you' : live === 'working' ? 'Working…' : C.shortAge(row.startedAt, nowSec(), tz())) : null,
+      compact ? null : els('span', { key: 'm', className: 'hgt-meta' }, [
         el('span', { key: 't', className: 'hgt-name hgt-normal' }, row.title),
         el('span', { key: 's', className: 'hgt-sub' }, [live === 'needs' ? 'Needs you' : live === 'working' ? 'Working…' : row.messages != null ? `${row.messages} messages` : '', C.shortAge(row.startedAt, nowSec(), tz())].filter(Boolean).join(' · '))
       ])
@@ -1796,7 +1799,7 @@ function AgentColumn({ m, s, column, tools = false }) {
     data.status === 'loading' && !data.rows.length ? el('div', { key: 'l', className: 'hgt-muted hgt-pad' }, 'Loading chats…') : null,
     data.status === 'error' && !data.rows.length ? els('div', { key: 'e', className: 'hgt-pad' }, [el('div', { key: 'm', className: 'hgt-muted' }, data.error), el('button', { key: 'r', type: 'button', className: 'hgt-link', onClick: () => m.reloadChats(agent.key) }, 'Try again')]) : null,
     data.status === 'ready' && !rows.length ? el('div', { key: 'n', className: 'hgt-muted hgt-pad' }, q ? 'No chats match.' : 'No other chats yet.') : null,
-    pinnedRows.length ? els('section', { key: 'pin', className: 'hgt-section' }, [el('div', { key: 'h', className: 'hgt-sechead' }, el('span', { className: 'hgt-capt' }, 'Pinned')), ...pinnedRows.map(r => jsx(ChatRow, { key: r.id, m, s, agent, row: r }))]) : null,
+    pinnedRows.length ? els('section', { key: 'pin', className: 'hgt-section' }, [el('div', { key: 'h', className: 'hgt-sechead' }, el('span', { className: 'hgt-capt' }, 'Pinned')), ...pinnedRows.map(r => jsx(ChatRow, { key: r.id, m, s, agent, row: r, compact: true }))]) : null,
     ...groups.map(g => els('section', { key: g.label, className: 'hgt-section' }, [el('div', { key: 'h', className: 'hgt-sechead' }, el('span', { className: 'hgt-capt' }, g.label)), ...g.rows.map(r => jsx(ChatRow, { key: r.id, m, s, agent, row: r }))]))
   ])
 }
@@ -2036,6 +2039,8 @@ ${P} .hgt-btn:hover{background:var(--portal-sidebar-press)}
 ${P} .hgt-chat{min-height:var(--portal-sidebar-chat-row,40px);border-radius:var(--portal-sidebar-chat-radius,8px);padding:4px 8px}
 ${P} .hgt-chat:hover{background:none;box-shadow:inset 0 0 0 var(--portal-sidebar-row-hover-rule-width,1px) var(--portal-sidebar-row-hover-rule,var(--portal-stroke-hairline))}
 ${P} .hgt-chat.is-selected{background:var(--portal-sidebar-row-selected)}
+${P} .hgt-chat.is-compact{min-height:28px;padding:2px 8px}
+${P} .hgt-chatage{font:var(--portal-sidebar-caption,11px)/1.3 var(--portal-font-signal,inherit);color:var(--portal-text-quaternary)}
 ${P} .hgt-chat .hgt-name{font-weight:var(--portal-sidebar-row-weight,500);color:var(--portal-sidebar-chat-ink,inherit)}
 ${P} .hgt-chat.is-selected .hgt-name{font-weight:600;color:var(--portal-sidebar-row-selected-ink,inherit)}
 ${P} .hgt-back{color:var(--portal-text-secondary);margin:4px 0 8px;padding:6px 8px;border-radius:var(--portal-radius-control,8px)}
@@ -2072,6 +2077,9 @@ ${R} .hgt-sub{display:none}
 ${R}.is-collapsed .hgt-top,${R}.is-collapsed .hgt-searchrow,${R}.is-collapsed .hgt-sechead,${R}.is-collapsed .hgt-meta,${R}.is-collapsed .hgt-right,${R}.is-collapsed .hgt-note-line,${R}.is-collapsed .hgt-editbar{display:none}
 ${R}.is-collapsed .hgt-agent{justify-content:center;padding:6px 0}
 ${R}.is-collapsed .hgt-scroll{padding-top:6px}
+${R} .hgt-agent.hgt-pchat{padding:3px 6px;gap:6px;min-height:0}
+${R} .hgt-pchat .hgt-name{font-size:12px;font-weight:400}
+${R} .hgt-section[aria-label="Pinned chats"] .hgt-agentwrap{margin-bottom:0}
 ${R}.is-collapsed .hgt-pchip{flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:5px 2px}
 ${R} .hgt-pchip-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;width:100%;text-align:center;font-size:9.5px;line-height:11px;color:var(--portal-text-secondary,inherit);word-break:break-word}
 ${R} .hgt-pchip.is-selected .hgt-pchip-t{color:inherit}
@@ -2221,6 +2229,9 @@ const CSS = `
 .hgt-chat{flex:1;min-width:0;display:flex;align-items:center;gap:7px;text-align:left;padding:6px 7px;border-radius:8px}
 .hgt-chat:hover{background:var(--ui-row-hover-background)}
 .hgt-chat.is-selected{background:var(--ui-row-active-background,var(--ui-selection-background))}
+.hgt-chat.is-compact{padding-block:3px}
+.hgt-chattitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hgt-chatage{flex:none;font-size:11px;color:var(--ui-text-tertiary)}
 .hgt-chatdot{display:grid;place-items:center;width:10px;flex:none}
 .hgt-muted{color:var(--ui-text-tertiary)}
 .hgt-pad{padding:10px 12px}
@@ -2232,7 +2243,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.6',
+  version: '0.3.7',
   defaultEnabled: true,
   register(ctx) {
     try {

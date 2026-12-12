@@ -266,10 +266,10 @@ test('labelFor falls back to the route when the title is just Hermes', () => {
 })
 
 test('pinned chats leave the agent list by default (Concept C) and come back only on request', () => {
-  assert.equal(C.defaultPrefs(0).pinnedChatsInList, false)
-  assert.equal(C.normalizePrefs({ version: 1 }, 0).pinnedChatsInList, false)
+  assert.equal(C.defaultPrefs(0).pinnedChatsInList, true)
+  assert.equal(C.normalizePrefs({ version: 1 }, 0).pinnedChatsInList, true)
   assert.equal(C.normalizePrefs({ version: 1, pinnedChatsInList: true }, 0).pinnedChatsInList, true)
-  assert.equal(C.normalizePrefs({ version: 1, pinnedChatsInList: 'yes' }, 0).pinnedChatsInList, false)
+  assert.equal(C.normalizePrefs({ version: 1, pinnedChatsInList: false }, 0).pinnedChatsInList, false)
   // The redesign's left menu lists pins by default, on its own switch.
   assert.equal(C.defaultPrefs(0).pinnedChatsInRail, true)
   assert.equal(C.normalizePrefs({ version: 1 }, 0).pinnedChatsInRail, true)

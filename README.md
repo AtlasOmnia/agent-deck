@@ -43,9 +43,10 @@ copy of Hermes (redesign) or by `npm run demo` (classic). "Example Plugin" is a 
 - **Pinned chats** are Hermes's own pins (the same ones the Chats list shows). Each agent's pins
   sit above its chats. In the redesign every pin is also listed above All agents in the left menu;
   folding the menu turns them into small chips with the chat's first words and the agent's avatar
-  (hover for the full title). In classic, turn on *Pinned chats in the agent list* in the filter
-  menu to list every pin at the top of the agent list (the redesign's menu has its own switch of
-  the same name). Pin or unpin from any chat row. Agent Deck remembers
+  (hover for the full title). In classic every pin is listed at the top of the agent list too. Both
+  are on by default; turn off *Pinned chats in the agent list* in the filter menu to hide them
+  (the redesign's menu and classic each keep their own setting). Pinned chats are one compact
+  line: the title and its age. Pin or unpin from any chat row. Agent Deck remembers
   each pin and unpin you make here, because Hermes can only save pins for the window's own agent
   and can put an old pin back when it starts.
 - **Pinned agents**: right-click an agent (or drag it) to pin it.

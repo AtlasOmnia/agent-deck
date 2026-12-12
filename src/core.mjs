@@ -39,8 +39,8 @@ export function defaultPrefs(now = 0) {
     show: 'all',
     sort: 'manual',
     pinnedChatsOpen: true,
-    // Concept C: the agent column lists agents only; each agent's pins sit above its own chats.
-    pinnedChatsInList: false,
+    // Every pinned chat is also listed above the agents (classic); switch off in the filter menu.
+    pinnedChatsInList: true,
     // Redesign: every pinned chat is listed above All agents in the left menu.
     pinnedChatsInRail: true,
     // Pins and unpins made here that Hermes has not confirmed yet (see applyPinEdits).
@@ -102,7 +102,7 @@ export function normalizePrefs(raw, now = 0) {
     show: pick(raw.show, SHOWS, base.show),
     sort: pick(raw.sort, SORTS, base.sort),
     pinnedChatsOpen: raw.pinnedChatsOpen !== false,
-    pinnedChatsInList: raw.pinnedChatsInList === true,
+    pinnedChatsInList: raw.pinnedChatsInList !== false,
     pinnedChatsInRail: raw.pinnedChatsInRail !== false,
     pinEdits: normalizePinEdits(raw.pinEdits),
     pinEditsAt: finite(raw.pinEditsAt) ?? 0,
