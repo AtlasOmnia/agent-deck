@@ -16,19 +16,11 @@ beside it. Folding the menu leaves the pinned chats as small titled chips and th
 ![Agent Deck in the redesigned interface: pinned chats and agents in the left menu, the selected agent's chats with Go-To and Apps on top, and the conversation](docs/images/overview-redesign.png)
 
 <sub>Screenshots show made-up sample agents and chats, rendered by the real plugin in a test
-copy of Hermes (redesign) or by `npm run demo` (classic). "Example Plugin" is a stand-in page.</sub>
+copy of Hermes. "Example Plugin" is a stand-in page.</sub>
 
 | Go-To menu | Apps menu | Left menu folded |
 | --- | --- | --- |
 | <img src="docs/images/goto-redesign.png" alt="Go-To menu: All chats, Group chats, Inbox, Manage agents, Connections, Hermes Market, Library, Routines and Settings" width="250"> | <img src="docs/images/apps-redesign.png" alt="Apps menu: plugin pages, Add this page and Manage plugins" width="250"> | <img src="docs/images/folded-redesign.png" alt="The left menu folded: pinned chats as small titled chips above the agents' avatars" width="250"> |
-
-**Classic interface:**
-
-![Agent Deck in the classic interface](docs/images/overview-light.png)
-
-| Agent's chats | Filter and view | Scheduled reports |
-| --- | --- | --- |
-| <img src="docs/images/agent-view.png" alt="An agent's card with New chat and Settings, and its chats grouped by day" width="250"> | <img src="docs/images/filter.png" alt="Filter popover: show, sort, row density and options" width="250"> | <img src="docs/images/bell.png" alt="Bell popover listing scheduled reports with unread dots" width="250"> |
 
 ## Features
 
