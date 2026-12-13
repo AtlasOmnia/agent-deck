@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Deck flight smoke (fixture)</title>
+<!-- FIXTURE, not Hermes: renders the built desktop/plugin.js beside a chat-shaped page that uses the
+     host's data-slot names, and feeds it synthetic SDK events. Served only by scripts/smoke-flight.mjs,
+     which also serves React from a local copy under /__vendor/ (no network). -->
+<script type="importmap">
+{ "imports": {
+  "react": "/__vendor/react.mjs",
+  "react/jsx-runtime": "/__vendor/react-jsx-runtime.mjs",
+  "react-dom/client": "/__vendor/react-dom-client.mjs",
+  "@hermes/plugin-sdk": "./flight-sdk-stub.mjs"
+} }
+</script>
+<script>
+// Probes installed before anything else loads. The harness keeps its own timers on the originals,
+// so the counters below see only the page's and the plugin's work.
+(() => {
+  const W = window
+  const orig = { raf: W.requestAnimationFrame.bind(W), setTimeout: W.setTimeout.bind(W), setInterval: W.setInterval.bind(W), clearInterval: W.clearInterval.bind(W) }
+  const probe = (W.__probe = { orig, raf: 0, timeouts: 0, errors: [], audioMade: 0, audioClosed: 0, longtasks: [] })
+  W.requestAnimationFrame = fn => {
+    probe.raf++
+    return orig.raf(fn)
+  }
+  W.setTimeout = (fn, ms, ...a) => {
+    probe.timeouts++
+    return orig.setTimeout(fn, ms, ...a)
+  }
+  W.addEventListener('error', e => probe.errors.push(String(e.message || e)))
+  W.addEventListener('unhandledrejection', e => probe.errors.push('unhandled rejection: ' + String(e.reason)))
+  const AC = W.AudioContext
+  if (AC) {
+    W.AudioContext = class extends AC {
+      constructor(...a) {
+        super(...a)
+        probe.audioMade++
+      }
+      close() {
+        probe.audioClosed++
+        return super.close()
+      }
+    }
+  }
+  try {
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries()) probe.longtasks.push(Math.round(e.duration))
+    }).observe({ type: 'longtask' })
+  } catch {}
+})()
+</script>
+<style>
+  :root {
+    --ui-text-primary: color-mix(in srgb, #e6edf3 94%, transparent);
+    --ui-text-secondary: color-mix(in srgb, #e6edf3 74%, transparent);
+    --ui-text-tertiary: color-mix(in srgb, #e6edf3 54%, transparent);
+    --ui-accent: #2ea043;
+    --ui-stroke-secondary: color-mix(in srgb, #2ea043 18%, color-mix(in srgb, #e6edf3 12%, transparent));
+    --ui-stroke-tertiary: color-mix(in srgb, #2ea043 10%, color-mix(in srgb, #e6edf3 8%, transparent));
+    --ui-control-hover-background: color-mix(in srgb, #2ea043 8%, color-mix(in srgb, #e6edf3 6%, transparent));
+    --ui-row-hover-background: color-mix(in srgb, #2ea043 6%, color-mix(in srgb, #e6edf3 4%, transparent));
+    --ui-row-active-background: color-mix(in srgb, #2ea043 14%, color-mix(in srgb, #e6edf3 7%, transparent));
+    --ui-red: #f85149;
+    --ui-bg-elevated: #1c2128;
+    --ui-status-warning: #d29922;
+    --bg-sidebar: #12161c; --bg-main: #0d1117; --bubble: #1c2128; --line: #262c34;
+    color-scheme: dark;
+  }
+  :root.light {
+    --ui-text-primary: color-mix(in srgb, #1f2328 94%, transparent);
+    --ui-text-secondary: color-mix(in srgb, #1f2328 74%, transparent);
+    --ui-text-tertiary: color-mix(in srgb, #1f2328 54%, transparent);
+    --ui-accent: #196d31;
+    --ui-bg-elevated: #fdfdfd;
+    --bg-sidebar: #fefefe; --bg-main: #ffffff; --bubble: #f3f4f2; --line: #e7e9e6;
+    color-scheme: light;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { display: flex; background: var(--bg-main); color: var(--ui-text-primary);
+    font-family: -apple-system, "SF Pro Text", "Segoe UI", system-ui, sans-serif; }
+  #side { flex: none; width: 320px; height: 100%; background: var(--bg-sidebar); border-right: 1px solid var(--line); }
+  #main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #main header { padding: 14px 22px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 13px; }
+  [data-slot="thread"] { flex: 1; min-height: 0; overflow-y: auto; padding: 22px; display: flex; flex-direction: column; gap: 12px; font-size: 13.5px; line-height: 1.5; }
+  [data-role="user"] { align-self: flex-end; max-width: 520px; padding: 10px 14px; border-radius: 14px; background: var(--ui-accent); color: #fff; }
+  [data-role="assistant"] { max-width: 640px; padding: 10px 14px; border-radius: 14px; background: var(--bubble); }
+  [data-role="assistant"] p { margin: 0 0 6px; }
+  [data-slot="aui_message-streaming-marker"] { display: none; }
+  [data-slot="composer-root"] { margin: 0 22px 22px; }
+  [data-slot="composer-surface"] { border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; }
+  [data-slot="composer-rich-input"] { min-height: 22px; outline: none; font-size: 13.5px; white-space: pre-wrap; }
+  body.narrow #side { display: none; }
+</style>
+</head>
+<body>
+<div id="side"></div>
+<div id="main">
+  <header>Hermes · fixture chat</header>
+  <div data-slot="thread" id="thread"></div>
+  <div data-slot="composer-dock"><div data-slot="composer-root"><div data-slot="composer-surface">
+    <div data-slot="composer-rich-input" contenteditable="true" role="textbox" aria-label="Message"></div>
+  </div></div></div>
+</div>
+<script type="module">
+import { createRoot } from 'react-dom/client'
+import { host } from '@hermes/plugin-sdk'
+import { seedPrefs } from './fixtures.mjs'
+
+const probe = window.__probe
+const thread = document.getElementById('thread')
+const composer = document.querySelector('[data-slot="composer-rich-input"]')
+const filler = 'This is synthetic fixture text so the thread has enough height to scroll while the harness streams, types and scrolls at the same time.'
+const msg = (role, text) => {
+  const root = document.createElement('div')
+  root.dataset.slot = role === 'user' ? 'aui_user-message-root' : 'aui_assistant-message-root'
+  root.dataset.role = role
+  if (role === 'user') root.textContent = text
+  else {
+    const content = document.createElement('div')
+    content.dataset.slot = 'aui_assistant-message-content'
+    content.append(Object.assign(document.createElement('p'), { textContent: text }))
+    root.append(content)
+  }
+  thread.append(root)
+  return root
+}
+function seedThread() {
+  thread.replaceChildren()
+  for (let i = 0; i < 6; i++) {
+    msg('user', `Fixture question ${i + 1}?`)
+    msg('assistant', `${filler} ${filler}`)
+  }
+  thread.scrollTop = thread.scrollHeight
+}
+seedThread()
+
+// One plugin incarnation: what the Hermes loader gives register() and takes back on unload.
+const store = new Map([['prefs.v1', seedPrefs()], ['fronted.v1', true]])
+let live = null
+let generation = 0
+async function load() {
+  if (live) unload()
+  const mod = await import(`../desktop/plugin.js${generation ? `?generation=${generation}` : ''}`)
+  generation++
+  const handlers = new Map()
+  const disposers = []
+  const roots = []
+  const ctx = {
+    storage: { get: (k, d) => (store.has(k) ? structuredClone(store.get(k)) : d), set: (k, v) => store.set(k, structuredClone(v)) },
+    register(c) {
+      if (c.area !== 'panes' || c.id !== 'agents') return () => {}
+      const root = createRoot(document.getElementById('side'))
+      root.render(c.render())
+      roots.push(root)
+      return () => root.unmount()
+    },
+    onEvent(type, fn) {
+      if (!handlers.has(type)) handlers.set(type, new Set())
+      handlers.get(type).add(fn)
+      return () => handlers.get(type)?.delete(fn)
+    },
+    onDispose(fn) {
+      disposers.push(fn)
+    }
+  }
+  mod.default.register(ctx)
+  live = { handlers, disposers, roots }
+}
+function unload() {
+  if (!live) return
+  for (const fn of live.disposers.splice(0).reverse()) {
+    try {
+      fn()
+    } catch (e) {
+      probe.errors.push('dispose: ' + String(e))
+    }
+  }
+  for (const r of live.roots) r.unmount()
+  live = null
+}
+
+let seq = 0
+let turnNo = 0
+let streamRoot = null
+const sid = () => host.state.focusedSessionId.get()
+function emit(type, payload = {}, over = {}) {
+  const env = { type, payload, session_id: sid(), seq: ++seq, replayed: false, connectionId: 'local', profile: 'default', ...over }
+  let n = 0
+  for (const fn of live?.handlers.get(type) || []) {
+    n++
+    try {
+      fn(env)
+    } catch (e) {
+      probe.errors.push(`handler ${type}: ${e}`)
+    }
+  }
+  return n
+}
+const fx = {
+  load,
+  unload,
+  emit,
+  listeners: () => [...(live?.handlers.values() || [])].reduce((n, s) => n + s.size, 0),
+  setState: (name, v) => host.state[name].set(v),
+  // Like the app, sending and a new reply scroll the thread to the bottom.
+  send() {
+    msg('user', 'Synthetic prompt from the smoke harness.')
+    thread.scrollTop = thread.scrollHeight
+    host.state.awaitingResponse.set(true)
+    host.state.busy.set(true)
+  },
+  start() {
+    turnNo++
+    streamRoot = msg('assistant', '')
+    const marker = document.createElement('span')
+    marker.dataset.slot = 'aui_message-streaming-marker'
+    marker.dataset.messageStreaming = 'true'
+    streamRoot.prepend(marker)
+    thread.scrollTop = thread.scrollHeight
+    host.state.awaitingResponse.set(false)
+    return emit('message.start', { turn_id: `turn-${turnNo}` })
+  },
+  delta(text = ' streamed words') {
+    const p = streamRoot?.querySelector('p')
+    if (p) p.textContent += text
+    const near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
+    if (near) thread.scrollTop = thread.scrollHeight
+    return emit('message.delta', { turn_id: `turn-${turnNo}`, text: null })
+  },
+  complete(status = 'complete') {
+    streamRoot?.querySelector('[data-slot="aui_message-streaming-marker"]')?.remove()
+    streamRoot = null
+    host.state.busy.set(false)
+    return emit('message.complete', { turn_id: `turn-${turnNo}`, status })
+  },
+  resetThread: seedThread,
+  removeThread() {
+    thread.removeAttribute('data-slot')
+  },
+  restoreThread() {
+    thread.dataset.slot = 'thread'
+  },
+  clearComposer() {
+    composer.textContent = ''
+  },
+  canvasHash() {
+    const c = document.querySelector('[data-agent-deck-flight] canvas')
+    if (!c || !c.width) return null
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    let h = 2166136261
+    for (let i = 0; i < d.length; i += 4 * 3) h = Math.imul(h ^ d[i + 3] ^ (d[i] << 8), 16777619) >>> 0
+    return h.toString(16)
+  },
+  textHash() {
+    const s = thread.textContent + '\u0000' + composer.textContent
+    let h = 2166136261
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0
+    return h.toString(16)
+  },
+  layer() {
+    const layers = document.querySelectorAll('[data-agent-deck-flight]')
+    const l = layers[0]
+    if (!l) return { count: 0 }
+    const cs = getComputedStyle(l)
+    const c = l.querySelector('canvas')
+    return {
+      count: layers.length,
+      canvases: l.querySelectorAll('canvas').length,
+      ariaHidden: l.getAttribute('aria-hidden'),
+      inert: l.inert === true,
+      pointerEvents: cs.pointerEvents,
+      position: cs.position,
+      zIndex: cs.zIndex,
+      tabbable: l.querySelectorAll('[tabindex],a,button,input').length,
+      text: l.textContent.length,
+      canvas: c ? { w: c.width, h: c.height, cssW: c.clientWidth, cssH: c.clientHeight } : null
+    }
+  },
+  // Where the flyer is: the box of painted pixels on the layer canvas, in viewport CSS pixels.
+  flyerBox() {
+    const c = document.querySelector('[data-agent-deck-flight] canvas')
+    if (!c || !c.width) return null
+    const g = c.getContext('2d')
+    const { width: w, height: h } = c
+    const data = g.getImageData(0, 0, w, h).data
+    let x0 = w, y0 = h, x1 = -1, y1 = -1, n = 0
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        if (data[(y * w + x) * 4 + 3] > 24) {
+          n++
+          if (x < x0) x0 = x
+          if (x > x1) x1 = x
+          if (y < y0) y0 = y
+          if (y > y1) y1 = y
+        }
+      }
+    }
+    if (!n) return { painted: 0 }
+    const k = c.clientWidth / w
+    return { painted: n, left: Math.round(x0 * k), top: Math.round(y0 * k), right: Math.round(x1 * k), bottom: Math.round(y1 * k) }
+  },
+  anchors() {
+    const r = el => {
+      const b = el?.getBoundingClientRect()
+      return b ? { left: Math.round(b.left), top: Math.round(b.top), right: Math.round(b.right), bottom: Math.round(b.bottom) } : null
+    }
+    const roots = thread.querySelectorAll('[data-slot="aui_assistant-message-root"]')
+    return { composer: r(composer), lastAssistant: r(roots[roots.length - 1]?.querySelector('[data-slot="aui_assistant-message-content"]')), viewport: { w: innerWidth, h: innerHeight } }
+  },
+  // Copies of one fixed region of the flyer canvas (CSS px) every `ms`, at constant scale on a dark tile:
+  // shows effects (bolt, impact, sparks) in sequence, which screenshots catch only by chance.
+  async regionSheet(region, count = 10, ms = 60) {
+    const c = document.querySelector('[data-agent-deck-flight] canvas')
+    if (!c) return null
+    const k = c.width / c.clientWidth
+    const cols = 5, tw = region.width, th = region.height
+    const sheet = document.createElement('canvas')
+    sheet.width = cols * tw
+    sheet.height = Math.ceil(count / cols) * th
+    const g = sheet.getContext('2d')
+    g.fillStyle = '#0d1117'
+    g.fillRect(0, 0, sheet.width, sheet.height)
+    const t0 = performance.now()
+    for (let i = 0; i < count; i++) {
+      const x = (i % cols) * tw, y = Math.floor(i / cols) * th
+      g.drawImage(c, region.x * k, region.y * k, tw * k, th * k, x, y, tw, th)
+      g.strokeStyle = '#30363d'
+      g.strokeRect(x + 0.5, y + 0.5, tw - 1, th - 1)
+      g.fillStyle = '#8b949e'
+      g.font = '12px sans-serif'
+      g.fillText(Math.round(performance.now() - t0) + ' ms', x + 6, y + 16)
+      await new Promise(r => probe.orig.setTimeout(r, ms))
+    }
+    return sheet.toDataURL('image/png')
+  },
+  // Painted flyer boxes on every frame for `ms` (sampled on the original rAF, so not counted as page work).
+  sampleBoxes(ms = 1000) {
+    return new Promise(done => {
+      const out = []
+      const t0 = performance.now()
+      const tick = () => {
+        out.push({ t: Math.round(performance.now() - t0), ...fx.flyerBox() })
+        if (performance.now() - t0 < ms) probe.orig.raf(tick)
+        else done(out)
+      }
+      probe.orig.raf(tick)
+    })
+  },
+  // What the resting flyer must keep off, measured here independently of the plugin: the newest reply's text
+  // box and the newest prompt (both cut to the visible thread), and the composer.
+  keepBoxes() {
+    const r = el => {
+      const b = el?.getBoundingClientRect()
+      return b ? { left: Math.round(b.left), top: Math.round(b.top), right: Math.round(b.right), bottom: Math.round(b.bottom) } : null
+    }
+    const t = r(thread)
+    const cut = b => {
+      if (!b || !t) return b
+      const c = { left: Math.max(b.left, t.left), top: Math.max(b.top, t.top), right: Math.min(b.right, t.right), bottom: Math.min(b.bottom, t.bottom) }
+      return c.right > c.left && c.bottom > c.top ? c : null
+    }
+    const replies = thread.querySelectorAll('[data-slot="aui_assistant-message-root"]')
+    const prompts = thread.querySelectorAll('[data-slot="aui_user-message-root"]')
+    return {
+      reply: cut(r(replies[replies.length - 1]?.querySelector('[data-slot="aui_assistant-message-content"]'))),
+      prompt: cut(r(prompts[prompts.length - 1])),
+      composer: r(document.querySelector('[data-slot="composer-root"]')),
+      viewport: { w: innerWidth, h: innerHeight }
+    }
+  },
+  // Frame pacing and input-to-frame lag, measured on the original rAF (not counted as page work).
+  startMeter() {
+    const m = (fx.meter = { frames: [], lags: [], pending: [], raf0: probe.raf, lt0: probe.longtasks.length, on: true, t0: performance.now() })
+    m.onKey = e => m.pending.push(e.timeStamp)
+    document.addEventListener('keydown', m.onKey, true)
+    const tick = t => {
+      if (!m.on) return
+      m.frames.push(t)
+      for (const ts of m.pending.splice(0)) m.lags.push(performance.now() - ts)
+      probe.orig.raf(tick)
+    }
+    probe.orig.raf(tick)
+  },
+  stopMeter() {
+    const m = fx.meter
+    m.on = false
+    document.removeEventListener('keydown', m.onKey, true)
+    const gaps = m.frames.slice(1).map((t, i) => t - m.frames[i]).sort((a, b) => a - b)
+    const lags = m.lags.sort((a, b) => a - b)
+    const q = (a, p) => (a.length ? Math.round(a[Math.min(a.length - 1, Math.floor(a.length * p))] * 10) / 10 : null)
+    const secs = (performance.now() - m.t0) / 1000
+    const lt = probe.longtasks.slice(m.lt0)
+    return {
+      seconds: Math.round(secs * 100) / 100,
+      fps: Math.round((m.frames.length / secs) * 10) / 10,
+      frameGapP50: q(gaps, 0.5),
+      frameGapP95: q(gaps, 0.95),
+      frameGapMax: q(gaps, 1),
+      framesOver50ms: gaps.filter(g => g > 50).length,
+      inputLagP50: q(lags, 0.5),
+      inputLagP95: q(lags, 0.95),
+      inputLagMax: q(lags, 1),
+      keys: lags.length,
+      pageRafPerSec: Math.round(((probe.raf - m.raf0) / secs) * 10) / 10,
+      longtasks: lt.length,
+      longtaskMs: lt.reduce((a, b) => a + b, 0)
+    }
+  },
+  // Motion review: copies of the flyer canvas around the flyer, every `ms`, on a dark tile.
+  async motionSheet(count = 12, ms = 90, tile = 220) {
+    const c = document.querySelector('[data-agent-deck-flight] canvas')
+    if (!c) return null
+    const sheet = document.createElement('canvas')
+    const cols = 6
+    sheet.width = cols * tile
+    sheet.height = Math.ceil(count / cols) * tile
+    const g = sheet.getContext('2d')
+    g.fillStyle = '#0d1117'
+    g.fillRect(0, 0, sheet.width, sheet.height)
+    const k = c.width / c.clientWidth
+    for (let i = 0; i < count; i++) {
+      const b = fx.flyerBox()
+      if (b?.painted) {
+        const cx = ((b.left + b.right) / 2) * k
+        const cy = ((b.top + b.bottom) / 2) * k
+        const side = Math.max(tile, Math.max(b.right - b.left, b.bottom - b.top) + 40) * k
+        g.drawImage(c, cx - side / 2, cy - side / 2, side, side, (i % cols) * tile, Math.floor(i / cols) * tile, tile, tile)
+      }
+      g.fillStyle = '#8b949e'
+      g.font = '12px sans-serif'
+      g.fillText(String(i * ms) + ' ms', (i % cols) * tile + 6, Math.floor(i / cols) * tile + 16)
+      await new Promise(r => probe.orig.setTimeout(r, ms))
+    }
+    return sheet.toDataURL('image/png')
+  }
+}
+window.__fx = fx
+await load()
+window.__fxReady = true
+</script>
+</body>
+</html>

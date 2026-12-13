@@ -67,7 +67,9 @@ function defaultPrefs(now = 0) {
     tuckTabs: true,
     seen: {},
     // Pinned chats: when each was last looked at (session id -> seconds), for bold unread pins.
-    seenChats: {}
+    seenChats: {},
+    // Animated companion (the flyer): off until the user turns it on in the view popover.
+    companion: defaultCompanion()
   }
 }
 
@@ -125,7 +127,8 @@ function normalizePrefs(raw, now = 0) {
     tuckNav: raw.tuckNav !== false,
     tuckTabs: raw.tuckTabs !== false,
     seen,
-    seenChats: chatsSeenAt
+    seenChats: chatsSeenAt,
+    companion: normalizeCompanion(raw.companion)
   }
 }
 
@@ -624,8 +627,1891 @@ function labelFor(path, title) {
   return t && !/^hermes( agent)?$/i.test(t) ? t : pathLabel(path)
 }
 
-const C = Object.freeze({ PREFS_KEY, SECTION_IDS, DENSITIES, SHOWS, SORTS, TUCKED_NAV_IDS, agentKey, parseAgentKey, defaultPrefs, normalizePrefs, chatsColumnFits, buildAgents, arrangeAgents, isNew, viewAgents, placeAgent, stepAgent, togglePinAgent, stepSection, placeSection, togglePinChat, normalizePinEdits, setPinEdit, adoptNewerPinEdits, mergePinEdits, applyPinEdits, PIN_EDIT_KEEP, settlePinEdits, stepPinnedChat, placePinnedChat, refreshPinnedTitles, markChatsSeen, isChatUnread, markSeen, sessionTitle, BACKGROUND_SOURCES, chatRows, groupChats, liveState, sessionStates, initials, shortAge, safeAvatar, mergeInbox, pinnedRows, mergePins, normalizeApps, isPagePath, pageLabel, addApp, removeApp, pathLabel, labelFor })
+// ── animated companion (default off) ─────────────────────────────────────────
+// Preferences plus pure guards for the optional flyer. The guards see only event envelopes (type,
+// session, route, seq, turn id, status) and element boxes: never message or draft text.
+
+const COMPANION_CHARACTERS = Object.freeze(['kestrel', 'aurora'])
+const COMPANION_SIZES = Object.freeze(['small', 'medium', 'large'])
+const COMPANION_ACTIVITIES = Object.freeze(['subtle', 'normal', 'cinematic'])
+const FLIGHT_POSES = Object.freeze(['idle', 'typing', 'send', 'thinking', 'stream', 'complete', 'error'])
+// Shortest gap between two stream cues; deltas in between collapse into one trailing cue.
+const FLIGHT_STREAM_MS = Object.freeze({ subtle: 450, normal: 240, cinematic: 140 })
+const FLIGHT_TYPING_MS = 280
+const MAX_DONE_TURNS = 32
+
+const defaultCompanion = () => ({ enabled: false, character: 'kestrel', size: 'medium', activity: 'normal', sound: false })
+
+function normalizeCompanion(raw) {
+  const base = defaultCompanion()
+  if (!isRecord(raw)) return base
+  return {
+    enabled: raw.enabled === true,
+    character: pick(raw.character, COMPANION_CHARACTERS, base.character),
+    size: pick(raw.size, COMPANION_SIZES, base.size),
+    activity: pick(raw.activity, COMPANION_ACTIVITIES, base.activity),
+    sound: raw.sound === true
+  }
+}
+
+const sameCompanion = (a, b) => ['enabled', 'character', 'size', 'activity', 'sound'].every(k => a?.[k] === b?.[k])
+
+/** Change companion settings (invalid values are ignored); the same prefs object when nothing changes. */
+function setCompanion(prefs, patch) {
+  const cur = normalizeCompanion(prefs?.companion)
+  const p = isRecord(patch) ? patch : {}
+  const next = {
+    enabled: typeof p.enabled === 'boolean' ? p.enabled : cur.enabled,
+    character: pick(p.character, COMPANION_CHARACTERS, cur.character),
+    size: pick(p.size, COMPANION_SIZES, cur.size),
+    activity: pick(p.activity, COMPANION_ACTIVITIES, cur.activity),
+    sound: typeof p.sound === 'boolean' ? p.sound : cur.sound
+  }
+  return sameCompanion(next, prefs?.companion) ? prefs : { ...prefs, companion: next }
+}
+
+/** The createFlight options for these prefs, or null while the companion is off. */
+function companionOptions(prefs) {
+  const c = normalizeCompanion(prefs?.companion)
+  return c.enabled ? { character: c.character, size: c.size, activity: c.activity, sound: c.sound } : null
+}
+
+/** Equal keys mean an existing flight can stay; a different key means dispose and recreate. */
+const companionKey = opts => (opts ? [opts.character, opts.size, opts.activity, opts.sound ? 1 : 0].join('/') : '')
+
+/** Which chat the flyer may react to: the focused chat of this window, on a chat route only. */
+function flightTarget(raw) {
+  const path = str(raw?.path) || '/'
+  return {
+    sessionId: str(raw?.sessionId),
+    storedSessionId: str(raw?.storedSessionId),
+    connectionId: str(raw?.connectionId),
+    profile: str(raw?.profile),
+    path,
+    chat: !isPagePath(path)
+  }
+}
+
+const sameTarget = (a, b) => Boolean(a && b) && ['sessionId', 'storedSessionId', 'connectionId', 'profile', 'path'].every(k => a[k] === b[k])
+
+/** A fresh guard. `epoch` grows on every retarget so work scheduled for an older target is dropped. */
+function flightGuard(target, prev = null) {
+  return {
+    target: flightTarget(target),
+    epoch: (finite(prev?.epoch) ?? 0) + 1,
+    phase: 'idle',
+    turn: '',
+    doneTurns: [],
+    lastSeq: null,
+    lastStreamAt: -Infinity,
+    lastTypingAt: -Infinity,
+    pendingStream: false
+  }
+}
+
+/** Same guard while the target is unchanged; otherwise a new one (new epoch, no turn, no seq). */
+function retargetFlight(state, target) {
+  const t = flightTarget(target)
+  return state && sameTarget(state.target, t) ? state : flightGuard(t, state)
+}
+
+const FLIGHT_EVENT_POSES = Object.freeze({
+  'message.start': 'thinking',
+  'reasoning.delta': 'thinking',
+  'thinking.delta': 'thinking',
+  'tool.start': 'thinking',
+  'message.delta': 'stream',
+  'message.complete': 'complete',
+  error: 'error'
+})
+const FLIGHT_EVENT_TYPES = Object.freeze(Object.keys(FLIGHT_EVENT_POSES))
+
+const turnOf = p => (typeof p?.turn_id === 'string' ? p.turn_id.trim() : Number.isFinite(p?.turn_id) ? String(p.turn_id) : '')
+const retire = (list, turn) => (turn && !list.includes(turn) ? [...list, turn].slice(-MAX_DONE_TURNS) : list)
+
+/** One gateway event → { state, action: 'cue' | 'defer' | 'drop', pose?, wait?, reason? }.
+ *  Always keep the returned state. Rejects replays, events without a session, other sessions,
+ *  other connections or profiles, non-chat routes, duplicate or older seq, and turns already done. */
+function flightEvent(state, event, now = 0, streamMs = FLIGHT_STREAM_MS.normal) {
+  const drop = (reason, s = state) => ({ state: s, action: 'drop', reason })
+  if (!state?.target) return drop('inactive')
+  if (!isRecord(event) || typeof event.type !== 'string') return drop('malformed')
+  if (!Object.hasOwn(FLIGHT_EVENT_POSES, event.type)) return drop('ignored')
+  if (event.replayed) return drop('replayed')
+  const sid = str(event.session_id)
+  if (!sid) return drop('no-session')
+  const t = state.target
+  if (!t.chat || !t.sessionId) return drop('no-target')
+  if (sid !== t.sessionId) return drop('wrong-session')
+  if (t.connectionId && str(event.connectionId) && str(event.connectionId) !== t.connectionId) return drop('wrong-route')
+  if (t.profile && str(event.profile) && str(event.profile) !== t.profile) return drop('wrong-route')
+  const payload = isRecord(event.payload) ? event.payload : {}
+  const turn = turnOf(payload)
+  if (turn && state.doneTurns.includes(turn)) return drop('stale-turn')
+  const seq = finite(event.seq)
+  const start = event.type === 'message.start'
+  if (seq != null && state.lastSeq != null && seq <= state.lastSeq) {
+    // Only a new turn's start may arrive with a lower seq (the socket reconnected and restarted it).
+    if (!(start && turn && turn !== state.turn)) return drop('replayed')
+  }
+  const next = { ...state, lastSeq: seq ?? state.lastSeq }
+  if (turn && turn !== state.turn) {
+    next.doneTurns = retire(state.doneTurns, state.turn)
+    next.turn = turn
+  }
+  const cue = (pose, patch = {}) => ({ state: { ...next, phase: pose, ...patch }, action: 'cue', pose })
+  if (event.type === 'message.complete' || event.type === 'error') {
+    const status = str(payload.status)
+    const pose = event.type === 'error' || status === 'error' ? 'error' : status === 'interrupted' ? 'idle' : 'complete'
+    return cue(pose, { turn: '', doneTurns: retire(next.doneTurns, next.turn), pendingStream: false })
+  }
+  if (FLIGHT_EVENT_POSES[event.type] === 'stream') {
+    const since = now - state.lastStreamAt
+    if (state.phase === 'stream' && since < streamMs) return { state: { ...next, pendingStream: true }, action: 'defer', pose: 'stream', wait: Math.max(0, streamMs - since) }
+    return cue('stream', { lastStreamAt: now, pendingStream: false })
+  }
+  // thinking: once per phase; reasoning during a stream stays a stream (a tool call does not).
+  if (state.phase === 'thinking' && !start) return drop('coalesced', next)
+  if (state.phase === 'stream' && !start && event.type !== 'tool.start') return drop('coalesced', next)
+  return cue('thinking', { pendingStream: false })
+}
+
+/** The trailing cue after deltas were coalesced; nothing when the stream ended in between. */
+function flightFlush(state, now = 0) {
+  if (!state?.pendingStream || state.phase !== 'stream') return { state, action: 'drop', reason: 'idle' }
+  return { state: { ...state, pendingStream: false, lastStreamAt: now }, action: 'cue', pose: 'stream' }
+}
+
+const hasChat = t => Boolean(t?.chat && (t.sessionId || t.storedSessionId))
+
+/** Typing in a composer (timing only). Exactly one composer on screen, else the target is ambiguous. */
+function flightTyping(state, { now = 0, composers = 0, typingMs = FLIGHT_TYPING_MS } = {}) {
+  const drop = reason => ({ state, action: 'drop', reason })
+  if (!state?.target) return drop('inactive')
+  if (!hasChat(state.target)) return drop('no-target')
+  if (composers !== 1) return drop(composers > 1 ? 'ambiguous' : 'no-anchor')
+  if (state.phase === 'thinking' || state.phase === 'stream') return drop('busy')
+  if (now - state.lastTypingAt < typingMs) return drop('coalesced')
+  return { state: { ...state, phase: 'typing', lastTypingAt: now }, action: 'cue', pose: 'typing' }
+}
+
+/** The focused chat started waiting for a reply (host awaitingResponse went false → true). */
+function flightSend(state, { before = false, after = true } = {}) {
+  if (!state?.target) return { state, action: 'drop', reason: 'inactive' }
+  if (before || !after) return { state, action: 'drop', reason: 'ignored' }
+  if (!hasChat(state.target)) return { state, action: 'drop', reason: 'no-target' }
+  return { state: { ...state, phase: 'send', pendingStream: false }, action: 'cue', pose: 'send' }
+}
+
+/** Where to aim: exactly one visible box, else null (missing or ambiguous). Viewport CSS pixels. */
+function flightPoint(rects, pose, view) {
+  const w = finite(view?.width)
+  const h = finite(view?.height)
+  if (!w || !h || w <= 0 || h <= 0 || pose === 'idle') return null
+  const boxes = (Array.isArray(rects) ? rects : []).filter(
+    r => r && ['left', 'top', 'width', 'height'].every(k => Number.isFinite(r[k])) && r.width > 0 && r.height > 0 && r.left + r.width > 0 && r.top + r.height > 0 && r.left < w && r.top < h
+  )
+  if (boxes.length !== 1) return null
+  const r = boxes[0]
+  const composer = pose === 'typing' || pose === 'send'
+  const x = composer ? r.left + r.width * 0.8 : r.left + Math.min(r.width * 0.6, 360)
+  const y = composer ? r.top : r.top + r.height - 4
+  const clamp = (v, max) => Math.round(Math.max(0, Math.min(max, v)))
+  return { x: clamp(x, w), y: clamp(y, h) }
+}
+
+/** Boxes the resting flyer must keep off (e.g. the composer and the newest messages), in viewport CSS px:
+ *  finite, non-empty boxes cut to the viewport and, when given, to `clip` (the thread's visible area); at most 6. */
+function flightKeepOut(rects, view, clip = null) {
+  const w = finite(view?.width)
+  const h = finite(view?.height)
+  if (!w || !h || w <= 0 || h <= 0) return []
+  const edges = r => {
+    if (!r || typeof r !== 'object') return null
+    const left = finite(r.left)
+    const top = finite(r.top)
+    const right = finite(r.right) ?? (left != null && finite(r.width) != null ? left + r.width : null)
+    const bottom = finite(r.bottom) ?? (top != null && finite(r.height) != null ? top + r.height : null)
+    return left == null || top == null || right == null || bottom == null ? null : { left, top, right, bottom }
+  }
+  const c = clip ? edges(clip) : null
+  const bound = { left: Math.max(0, c?.left ?? 0), top: Math.max(0, c?.top ?? 0), right: Math.min(w, c?.right ?? w), bottom: Math.min(h, c?.bottom ?? h) }
+  const out = []
+  for (const r of Array.isArray(rects) ? rects : []) {
+    const e = edges(r)
+    if (!e) continue
+    const box = { left: Math.max(e.left, bound.left), top: Math.max(e.top, bound.top), right: Math.min(e.right, bound.right), bottom: Math.min(e.bottom, bound.bottom) }
+    if (box.right - box.left < 1 || box.bottom - box.top < 1) continue
+    out.push({ left: Math.round(box.left), top: Math.round(box.top), right: Math.round(box.right), bottom: Math.round(box.bottom) })
+    if (out.length >= 6) break
+  }
+  return out
+}
+
+// ── the redesign's left-menu foot (Notifications, Update, Settings) ─────────
+// Agent Deck shows these where its own controls are (the Notifications bell beside Search chats,
+// Update and Settings in Go-To) and hides the menu's rows only while those stand-ins are on screen.
+
+/** The number in a host count badge ("3", " 12 ", "99+"); 0 for anything else. */
+function unreadCount(text) {
+  const m = /^\s*(\d{1,6})\+?\s*$/.exec(typeof text === 'string' ? text : text == null ? '' : String(text))
+  return m ? Number(m[1]) : 0
+}
+
+/** A badge's text: nothing at 0, the number up to 99, then "99+". */
+const badgeText = n => (Number.isFinite(n) && n > 0 ? (n > 99 ? '99+' : String(Math.floor(n))) : '')
+
+/** True for a row that opens a menu or popover of its own (aria-haspopup), so hiding it could lose
+ *  actions only it has. Plain rows navigate or open one window. `data-state` says nothing: the app wraps
+ *  every foot row in a tooltip, whose trigger always carries one ("closed", "delayed-open"…). */
+function opensMenu(attrs) {
+  if (!attrs || typeof attrs !== 'object') return false
+  const pop = attrs.haspopup
+  return pop != null && pop !== '' && pop !== 'false'
+}
+
+/** Which foot rows to hide. `foot` says which rows the menu has ({ bell, update, settings: { menu } }),
+ *  `shown` which stand-ins are on screen ({ bell, goto }). The bell stays hidden while its tray is open
+ *  (the tray hangs off it), so a stand-in leaving mid-way does not make it jump. */
+function footTuck(foot, shown, was = null) {
+  const bell = Boolean(foot?.bell) && (Boolean(shown?.bell) || (Boolean(foot.bell.open) && Boolean(was?.bell)))
+  const update = Boolean(foot?.update) && Boolean(shown?.goto)
+  const settings = Boolean(foot?.settings) && !foot.settings.menu && Boolean(shown?.goto)
+  return { bell, update, settings }
+}
+
+/** The tokens for `html[data-hgt-foot]`, in a fixed order; '' when nothing is hidden. */
+const footTokens = tuck => ['bell', 'update', 'settings'].filter(k => tuck?.[k]).join(' ')
+
+/** Moves a fixed-position box onto `target` when its containing block is not the viewport: the next
+ *  offset given where the box was asked to go (`asked`) and where it landed (`got`). */
+function anchorShift(target, asked, got) {
+  const f = v => (Number.isFinite(v) ? v : 0)
+  return { left: Math.round(f(target?.left) + f(asked?.left) - f(got?.left)), top: Math.round(f(target?.top) + f(asked?.top) - f(got?.top)) }
+}
+
+/** The box the app's (invisible) bell is laid over: Agent Deck's bell, stretched to the right edge of
+ *  its pane, so the app's tray (which opens to the right of its bell) opens beside the pane instead of
+ *  over the buttons next to the bell. Whole CSS px. */
+function trayAnchor(bell, pane) {
+  const f = v => (Number.isFinite(v) ? v : 0)
+  const left = f(bell?.left)
+  const right = Math.max(left + f(bell?.width), f(pane?.right))
+  return { left: Math.round(left), top: Math.round(f(bell?.top)), width: Math.round(right - left), height: Math.round(f(bell?.height)) }
+}
+
+const C = Object.freeze({ PREFS_KEY, SECTION_IDS, DENSITIES, SHOWS, SORTS, TUCKED_NAV_IDS, agentKey, parseAgentKey, defaultPrefs, normalizePrefs, chatsColumnFits, buildAgents, arrangeAgents, isNew, viewAgents, placeAgent, stepAgent, togglePinAgent, stepSection, placeSection, togglePinChat, normalizePinEdits, setPinEdit, adoptNewerPinEdits, mergePinEdits, applyPinEdits, PIN_EDIT_KEEP, settlePinEdits, stepPinnedChat, placePinnedChat, refreshPinnedTitles, markChatsSeen, isChatUnread, markSeen, sessionTitle, BACKGROUND_SOURCES, chatRows, groupChats, liveState, sessionStates, initials, shortAge, safeAvatar, mergeInbox, pinnedRows, mergePins, normalizeApps, isPagePath, pageLabel, addApp, removeApp, pathLabel, labelFor, COMPANION_CHARACTERS, COMPANION_SIZES, COMPANION_ACTIVITIES, FLIGHT_POSES, FLIGHT_STREAM_MS, FLIGHT_TYPING_MS, defaultCompanion, normalizeCompanion, setCompanion, companionOptions, companionKey, flightTarget, flightGuard, retargetFlight, FLIGHT_EVENT_TYPES, flightEvent, flightFlush, flightTyping, flightSend, flightPoint, flightKeepOut, unreadCount, badgeText, opensMenu, footTuck, footTokens, anchorShift, trayAnchor })
+const Flight = (() => {
+// ── src/flight.mjs (inlined as an isolated namespace) ──
+const Art = (() => {
+// ── src/flyer.mjs (inlined as an isolated namespace) ──
+// Agent Deck flyer art: an original winged armored pilot, painted procedurally (no imports, no assets).
+// createFlyer(doc, character) -> { draw(ctx, pose, time, alpha = 1), dispose() }
+// draw() paints into a canvas already transformed so the sprite occupies local units -50..50 on both
+// axes, centered on (0,0), facing right. The wrist emitter sits at (44,-4) (idle/thinking bob moves it
+// by at most ~1 unit). Poses: idle, typing, send, thinking, stream, complete, error. time is in ms.
+// Body frames are pre-rendered lazily into small offscreen canvases (bounded LRU, sized to the target
+// scale); exhaust, emitter and visor glows are cheap live overlays drawn from cached glow sprites.
+
+const TAU = Math.PI * 2
+const EMITTER_X = 44
+const EMITTER_Y = -4
+const MARGIN = 56 // frame canvases cover local -56..56 so raised wings never clip
+const FRAME_BUDGET_BYTES = 8 * 1024 * 1024
+const RIM = 'rgba(206,238,246,0.85)' // thin light rim baked into cached frames: separates the graphite figure from dark themes
+
+const POSE_SPEC = {
+  idle: { frames: 10, period: 1800, bob: 1.0, bobPeriod: 2400, thrust: 0.42, pack: 0.3, glow: 0.35 },
+  typing: { frames: 8, period: 900, bob: 0.5, bobPeriod: 1300, thrust: 0.55, pack: 0.4, glow: 0.55 },
+  send: { frames: 8, period: 520, bob: 0, bobPeriod: 1000, thrust: 1, pack: 1, glow: 1 },
+  thinking: { frames: 10, period: 2200, bob: 0.9, bobPeriod: 2800, thrust: 0.34, pack: 0.24, glow: 0.3 },
+  stream: { frames: 8, period: 640, bob: 0.3, bobPeriod: 1100, thrust: 0.78, pack: 0.66, glow: 0.75 },
+  complete: { frames: 10, period: 1100, bob: 0.7, bobPeriod: 1400, thrust: 0.7, pack: 0.6, glow: 0.6 },
+  error: { frames: 8, period: 700, bob: 0, bobPeriod: 1000, thrust: 0.26, pack: 0.12, glow: 0.2 },
+}
+
+const LIGHT = (() => { const l = Math.hypot(-0.42, -0.91); return [-0.42 / l, -0.91 / l] })()
+
+function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255] }
+function mixHex(a, b, t) {
+  const x = hexRgb(a), y = hexRgb(b)
+  const c = x.map((v, i) => Math.round(v + (y[i] - v) * t))
+  return '#' + c.map(v => v.toString(16).padStart(2, '0')).join('')
+}
+function rgba(h, a) { const [r, g, b] = hexRgb(h); return `rgba(${r},${g},${b},${a})` }
+
+function armorSet(hi, lt, base, dk, deep, rim) {
+  return { hi, lt, base, dk, deep, rim, line: '#05070a', spec: 'rgba(255,255,255,0.55)' }
+}
+function dimSet(p, t) {
+  const d = '#06080b'
+  return { hi: mixHex(p.hi, d, t), lt: mixHex(p.lt, d, t), base: mixHex(p.base, d, t), dk: mixHex(p.dk, d, t), deep: mixHex(p.deep, d, t), rim: mixHex(p.rim, d, t * 1.2 > 1 ? 1 : t * 1.2), line: p.line, spec: 'rgba(255,255,255,0.22)' }
+}
+
+const LOOKS = {
+  // Kestrel: graphite, turquoise livery and seams, amber visor band, finned dome helm, segmented blade wings.
+  kestrel: {
+    armor: armorSet('#d6dfe7', '#97a4b1', '#4d5866', '#2a323c', '#151b22', '#29d3c3'),
+    trim: '#1fc9b9', trimHi: '#a2fbf1', livery: '#19b3a5',
+    visor: '#ffb547', visorHi: '#fff1c8', visorGlow: 'amber',
+    light: '#ffb547', lightGlow: 'amber',
+    helmet: 'dome', wings: 'blades', wingLen: 24,
+  },
+  // Aurora: pale gunmetal with amber livery, turquoise wraparound visor, twin-crest helm, membrane wings.
+  aurora: {
+    armor: armorSet('#e3e9ee', '#a1adb8', '#58636e', '#2c343d', '#151a20', '#ffbf5e'),
+    trim: '#ffb547', trimHi: '#fff0c4', livery: '#f0a03a',
+    visor: '#4ff0e2', visorHi: '#e4fffc', visorGlow: 'teal',
+    light: '#3fe6d6', lightGlow: 'teal',
+    helmet: 'crest', wings: 'membrane', wingLen: 25,
+  },
+}
+for (const look of Object.values(LOOKS)) { look.far = dimSet(look.armor, 0.42); look.mid = dimSet(look.armor, 0.18) }
+
+function rot(x, y, a) { const c = Math.cos(a), s = Math.sin(a); return [x * c - y * s, x * s + y * c] }
+function lightIn(r) { return rot(LIGHT[0], LIGHT[1], -r) }
+function lerp(a, b, t) { return a + (b - a) * t }
+function frac(v) { return v - Math.floor(v) }
+
+// Pose skeleton parameters at loop phase p (radians). Angles: a = body axis (hips -> chest), spread = wing
+// lift from trailing (0) through perpendicular (pi/2), leg drop toward the belly, knee fold toward the back.
+function poseParams(pose, p) {
+  const s = Math.sin, c = Math.cos
+  // Mostly upright (a near -1.2 = chest well above hips) so the figure reads as a standing pilot:
+  // helmet on top, the near arm reaching forward to the emitter, legs hanging with knees forward.
+  switch (pose) {
+    case 'typing': return {
+      sx: 15, sy: -15, a: -1.05 + 0.02 * s(p), spread: 1.95 + 0.14 * s(2 * p), farSpread: 2.3 + 0.14 * s(2 * p - 0.5),
+      leg: [0.42 + 0.05 * s(p), 0.62 + 0.12 * s(p)], leg2: [0.12 - 0.05 * s(p), 0.8 - 0.12 * s(p)],
+      head: 0.12, farArm: [2.35, 1.55 + 0.2 * s(2 * p)],
+    }
+    case 'send': return {
+      sx: 14.5 - 1.4 * Math.max(0, s(p)), sy: -11, a: -0.62, spread: 1.25 + 0.07 * s(p), farSpread: 1.6 + 0.07 * s(p - 0.4),
+      leg: [0.16, 0.34], leg2: [-0.02, 0.5], head: 0.04, farArm: [Math.PI - 0.5, Math.PI - 0.3],
+    }
+    case 'thinking': return {
+      sx: 14, sy: -17, a: -1.28 + 0.03 * s(p), spread: 2.1 + 0.12 * s(p), farSpread: 2.45 + 0.12 * s(p - 0.5),
+      leg: [0.5, 0.95], leg2: [0.18, 0.55], head: 0.3 + 0.06 * s(p), farArm: [2.45, 0.05], farFront: true,
+    }
+    case 'stream': return {
+      sx: 15, sy: -13, a: -0.78, spread: 1.5 + 0.1 * s(3 * p), farSpread: 1.9 + 0.1 * s(3 * p - 0.6),
+      leg: [0.24 + 0.04 * s(p), 0.42], leg2: [0.04, 0.55 + 0.04 * c(p)], head: 0.06, farArm: [Math.PI - 0.55, Math.PI - 0.3],
+    }
+    case 'complete': return {
+      sx: 14, sy: -17, a: -1.32 + 0.05 * s(p), spread: 2.3 + 0.28 * s(p), farSpread: 2.65 + 0.28 * s(p - 0.35),
+      leg: [0.36, 0.5], leg2: [0.05, 0.85], head: -0.2, farArm: [1.75 + 0.08 * s(p), -0.25 + 0.14 * s(p)], farFront: true,
+    }
+    case 'error': return {
+      sx: 16, sy: -12, a: -0.75 + 0.12 * s(3 * p), spread: 1.3 + 0.36 * s(3 * p), farSpread: 1.85 + 0.3 * s(3 * p + 1.7),
+      leg: [0.72 + 0.15 * s(2 * p), 0.4], leg2: [0.12, 0.5 + 0.12 * s(2 * p)], head: 0.22 + 0.12 * s(3 * p),
+      farArm: [0.45 + 0.5 * s(2 * p), -0.25 + 0.6 * s(2 * p)],
+    }
+    default: return { // idle hover
+      sx: 15, sy: -16, a: -1.2 + 0.03 * s(p), spread: 2.0 + 0.22 * s(p), farSpread: 2.35 + 0.22 * s(p - 0.4),
+      leg: [0.32 + 0.05 * s(p + 1), 0.58 + 0.08 * s(p + 1)], leg2: [0.06, 0.78], head: 0,
+      farArm: [2.5, 1.85],
+    }
+  }
+}
+
+// ---------- painting primitives (work on any 2D context) ----------
+
+function metal(g, pal, cx, cy, ext, r) {
+  const [lx, ly] = lightIn(r)
+  const gr = g.createLinearGradient(cx + lx * ext, cy + ly * ext, cx - lx * ext, cy - ly * ext)
+  gr.addColorStop(0, pal.hi)
+  gr.addColorStop(0.2, pal.lt)
+  gr.addColorStop(0.47, pal.base)
+  gr.addColorStop(0.55, pal.dk)
+  gr.addColorStop(0.86, pal.deep)
+  gr.addColorStop(1, pal.rim)
+  return gr
+}
+
+function outline(g, pal, w = 0.7) { g.lineWidth = w; g.strokeStyle = pal.line; g.lineJoin = 'round'; g.lineCap = 'round'; g.stroke() }
+
+function glowStroke(g, color, width, blur) {
+  g.save()
+  g.shadowColor = color; g.shadowBlur = blur
+  g.strokeStyle = color; g.lineWidth = width; g.lineCap = 'round'; g.lineJoin = 'round'
+  g.stroke()
+  g.restore()
+}
+
+// Tapered armored segment from (x1,y1) to (x2,y2) in the current frame; r0 = the frame's world rotation.
+function limb(g, pal, x1, y1, x2, y2, w1, w2, r0, opt) {
+  const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 0.001, ang = Math.atan2(dy, dx)
+  const r1 = w1 / 2, r2 = w2 / 2
+  g.save(); g.translate(x1, y1); g.rotate(ang)
+  g.beginPath()
+  g.moveTo(0, -r1); g.lineTo(len, -r2); g.arc(len, 0, r2, -Math.PI / 2, Math.PI / 2); g.lineTo(0, r1); g.arc(0, 0, r1, Math.PI / 2, Math.PI * 1.5); g.closePath()
+  g.fillStyle = metal(g, pal, len / 2, 0, Math.max(r1, r2) * 1.1, r0 + ang)
+  g.fill(); outline(g, pal)
+  const [, ly] = lightIn(r0 + ang); const side = ly < 0 ? 1 : -1 // local y side facing the light
+  g.beginPath(); g.moveTo(len * 0.18, -side * r1 * 0.5); g.lineTo(len * 0.82, -side * r2 * 0.5)
+  g.strokeStyle = pal.spec; g.lineWidth = 0.55; g.stroke()
+  if (opt && opt.band) { // armor ring seam
+    g.beginPath(); g.moveTo(len * opt.band, -lerp(r1, r2, opt.band)); g.lineTo(len * opt.band, lerp(r1, r2, opt.band))
+    g.strokeStyle = pal.line; g.lineWidth = 0.5; g.stroke()
+  }
+  g.restore()
+}
+
+function plateShadow(g, s, on) {
+  if (on) { g.shadowColor = 'rgba(0,0,0,0.5)'; g.shadowBlur = 2.4 * s; g.shadowOffsetX = 0.6 * s; g.shadowOffsetY = 0.9 * s }
+  else { g.shadowColor = 'transparent'; g.shadowBlur = 0; g.shadowOffsetX = 0; g.shadowOffsetY = 0 }
+}
+
+// ---------- body parts ----------
+
+function paintWing(g, look, pal, root, wingAng, spread, scale, far, s) {
+  const L = look.wingLen * scale
+  g.save(); g.translate(root[0], root[1]); g.rotate(wingAng)
+  const elbow = [L * 0.42, -1.6], tip = [L, 0.8]
+  const tail = -Math.min(spread * 0.92, 1.55)
+  const stations = [0.3, 0.44, 0.58, 0.72, 0.86, 0.99]
+  const lens = [12, 15, 18, 20, 21, 19]
+  const sparAt = t => t < 0.42 ? [lerp(0, elbow[0], t / 0.42), lerp(0, elbow[1], t / 0.42)] : [lerp(elbow[0], tip[0], (t - 0.42) / 0.58), lerp(elbow[1], tip[1], (t - 0.42) / 0.58)]
+  if (look.wings === 'membrane') {
+    const trail = stations.map((t, i) => { const a = -lerp(0.08, -tail, 1 - t); const b = sparAt(t); const l = lens[i] * scale * 0.95; return [b[0] + Math.cos(a) * l, b[1] + Math.sin(a) * l] })
+    g.beginPath(); g.moveTo(0, 0); g.lineTo(elbow[0], elbow[1]); g.lineTo(tip[0], tip[1])
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const q = trail[i], prev = i === trail.length - 1 ? tip : trail[i + 1]
+      g.quadraticCurveTo((prev[0] + q[0]) / 2 + 1.2, (prev[1] + q[1]) / 2 + 1.6, q[0], q[1])
+    }
+    g.quadraticCurveTo(trail[0][0] * 0.3, trail[0][1] * 0.6, 0, 0)
+    g.closePath()
+    const mid = sparAt(0.6), ta = [Math.cos(tail * 0.6), Math.sin(tail * 0.6)]
+    const gr = g.createLinearGradient(mid[0], mid[1], mid[0] + ta[0] * 22 * scale, mid[1] + ta[1] * 22 * scale)
+    gr.addColorStop(0, rgba('#2fe3d3', far ? 0.42 : 0.7))
+    gr.addColorStop(0.55, rgba('#3aa8d8', far ? 0.25 : 0.42))
+    gr.addColorStop(1, rgba('#ffb04a', far ? 0.2 : 0.38))
+    g.fillStyle = gr; g.fill()
+    g.lineWidth = 0.5; g.strokeStyle = rgba('#0b1a20', 0.6); g.stroke()
+    // trailing edge light
+    g.beginPath(); g.moveTo(tip[0], tip[1])
+    for (let i = trail.length - 1; i >= 0; i--) { const q = trail[i], prev = i === trail.length - 1 ? tip : trail[i + 1]; g.quadraticCurveTo((prev[0] + q[0]) / 2 + 1.2, (prev[1] + q[1]) / 2 + 1.6, q[0], q[1]) }
+    glowStroke(g, far ? rgba('#7ff6ec', 0.45) : '#8ff8ee', 0.7, 3 * s)
+    // ribs
+    for (let i = 0; i < stations.length; i += 1) {
+      const b = sparAt(stations[i]), q = trail[i]
+      g.beginPath(); g.moveTo(b[0], b[1]); g.lineTo(lerp(b[0], q[0], 0.92), lerp(b[1], q[1], 0.92))
+      g.strokeStyle = far ? pal.deep : pal.dk; g.lineWidth = 0.9; g.stroke()
+      g.strokeStyle = rgba(look.trim, far ? 0.35 : 0.7); g.lineWidth = 0.35; g.stroke()
+    }
+  } else {
+    for (let i = 0; i < stations.length; i++) {
+      const t = stations[i], b = sparAt(t), a = -lerp(0.08, -tail, 1 - t), l = lens[i] * scale, w = (3.6 + 0.5 * (i % 2)) * scale
+      g.save(); g.translate(b[0], b[1]); g.rotate(a)
+      g.beginPath(); g.moveTo(0, -w / 2); g.lineTo(l * 0.72, -w * 0.48); g.lineTo(l, -w * 0.05); g.lineTo(l * 0.8, w * 0.42); g.lineTo(0, w / 2); g.closePath()
+      g.fillStyle = metal(g, far ? pal : dimSet(pal, 0.12), l / 2, 0, w, wingAng + a)
+      g.fill(); outline(g, pal, 0.6)
+      g.beginPath(); g.moveTo(l * 0.1, 0); g.lineTo(l * 0.78, -w * 0.08); g.strokeStyle = pal.deep; g.lineWidth = 0.45; g.stroke()
+      if (i >= 2) { g.beginPath(); g.moveTo(l * 0.35, -w * 0.5); g.lineTo(l * 0.72, -w * 0.48); g.lineTo(l * 0.97, -w * 0.07); glowStroke(g, far ? rgba(look.trim, 0.45) : look.trim, 0.55, 2.4 * s) }
+      g.restore()
+    }
+  }
+  limb(g, pal, 0, 0, elbow[0], elbow[1], 4.6 * scale, 3.6 * scale, wingAng, { band: 0.55 })
+  limb(g, pal, elbow[0], elbow[1], tip[0], tip[1], 3.6 * scale, 1.9 * scale, wingAng, { band: 0.4 })
+  g.beginPath(); g.arc(elbow[0], elbow[1], 1.25 * scale, 0, TAU); g.fillStyle = far ? rgba(look.light, 0.5) : look.light
+  g.save(); g.shadowColor = look.light; g.shadowBlur = far ? 0 : 3 * s; g.fill(); g.restore()
+  g.beginPath(); g.arc(0, 0, 2.6 * scale, 0, TAU); g.fillStyle = metal(g, pal, 0, 0, 2.6, wingAng); g.fill(); outline(g, pal, 0.6)
+  g.restore()
+}
+
+const HEAD_SCALE = 1.4 // a big, clear helmet is what makes the small figure read as a pilot
+
+function paintHead(g, look, pal, hx, hy, ang, s) {
+  g.save(); g.translate(hx, hy); g.rotate(ang); g.scale(HEAD_SCALE, HEAD_SCALE)
+  plateShadow(g, s, true)
+  g.beginPath()
+  if (look.helmet === 'dome') {
+    // rounded dome, flat faceplate, short chin guard
+    g.moveTo(-6, -0.6)
+    g.bezierCurveTo(-6.4, -7.8, 3.4, -9, 6.6, -3.8)
+    g.lineTo(7.6, -0.6); g.lineTo(6.8, 3.2)
+    g.quadraticCurveTo(5, 6.3, 1, 6.2); g.lineTo(-3, 5.6)
+    g.quadraticCurveTo(-6.6, 4, -6, -0.6)
+  } else {
+    g.moveTo(-6, 0)
+    g.bezierCurveTo(-6.6, -7.2, 3.4, -8.6, 6.6, -3)
+    g.bezierCurveTo(7.9, -0.4, 7.6, 2.6, 6, 4.6)
+    g.quadraticCurveTo(3, 6.6, -1, 6.1); g.quadraticCurveTo(-6.1, 5, -6, 0)
+  }
+  g.closePath()
+  g.fillStyle = metal(g, pal, 0, 0, 7.2, ang); g.fill(); plateShadow(g, s, false); outline(g, pal)
+  // fins / crest (behind the visor, over the shell)
+  if (look.helmet === 'dome') {
+    g.beginPath(); g.moveTo(-3.2, -6.4); g.lineTo(-9.6, -8.2); g.lineTo(-5.8, -3.2); g.closePath()
+    g.fillStyle = metal(g, pal, -6, -6, 4, ang); g.fill(); outline(g, pal, 0.55)
+    g.beginPath(); g.moveTo(-3.6, -5.8); g.lineTo(-8.6, -7.6); glowStroke(g, look.trim, 0.45, 2 * s)
+  } else {
+    for (const [x0, y0, x1, y1] of [[-0.6, -7.2, -12, -11.2], [-3.4, -5.8, -12.6, -7.4]]) {
+      g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.lineTo(x0 - 2.2, y0 + 2.4); g.closePath()
+      g.fillStyle = metal(g, pal, (x0 + x1) / 2, (y0 + y1) / 2, 4, ang); g.fill(); outline(g, pal, 0.5)
+      g.beginPath(); g.arc(x1 + 0.9, y1 + 0.5, 0.75, 0, TAU); g.save(); g.shadowColor = look.light === '#3fe6d6' ? '#ffb547' : look.trim; g.shadowBlur = 3 * s; g.fillStyle = '#ffc56a'; g.fill(); g.restore()
+    }
+  }
+  // visor
+  g.beginPath()
+  if (look.helmet === 'dome') { g.moveTo(1.4, -2.9); g.quadraticCurveTo(5, -3.4, 7.3, -2.2); g.lineTo(7.1, 0.5); g.quadraticCurveTo(4, 0.9, 1.1, 0.4) }
+  else { g.moveTo(-0.4, -3.4); g.quadraticCurveTo(4.6, -3.8, 7.3, -1.9); g.quadraticCurveTo(7.5, 0.3, 7, 1.6); g.quadraticCurveTo(3.2, 1.6, 0.2, 0.9) }
+  g.closePath()
+  const vg = g.createLinearGradient(0, -3, 0, 1.6)
+  vg.addColorStop(0, look.visorHi); vg.addColorStop(0.45, look.visor); vg.addColorStop(1, mixHex(look.visor, '#3a1400', 0.45))
+  g.save(); g.shadowColor = look.visor; g.shadowBlur = 4 * s; g.fillStyle = vg; g.fill(); g.restore()
+  g.lineWidth = 0.45; g.strokeStyle = pal.line; g.stroke()
+  // panel seams and glint
+  g.beginPath(); g.moveTo(-1.2, -7.4); g.quadraticCurveTo(-2.6, -1, -1, 5.8); g.strokeStyle = pal.line; g.lineWidth = 0.45; g.stroke()
+  g.beginPath(); g.moveTo(1.2, 2.2); g.lineTo(5.6, 3.1); g.stroke()
+  g.beginPath(); g.moveTo(-3.6, -4.6); g.quadraticCurveTo(-0.5, -7.3, 3.4, -6.4); g.strokeStyle = 'rgba(255,255,255,0.7)'; g.lineWidth = 0.7; g.stroke()
+  g.beginPath(); g.moveTo(-5, 1.4); g.quadraticCurveTo(-4.2, 4.4, -1.6, 5.2); glowStroke(g, look.trim, 0.5, 2 * s)
+  g.restore()
+  const v = rot((look.helmet === 'dome' ? 4.6 : 4.2) * HEAD_SCALE, -1 * HEAD_SCALE, ang)
+  return { x: hx + v[0], y: hy + v[1] }
+}
+
+function paintTorso(g, look, pal, P, s) {
+  g.save(); g.translate(P.sx, P.sy); g.rotate(P.a)
+  g.beginPath()
+  g.moveTo(3, -6.2)
+  g.bezierCurveTo(-2, -8.2, -8, -8.2, -12, -6.6)
+  g.quadraticCurveTo(-17, -4.6, -20, -4.8)
+  g.quadraticCurveTo(-26, -6.2, -29, -2.4)
+  g.quadraticCurveTo(-30, 2.2, -27, 4.4)
+  g.lineTo(-21.5, 4.9)
+  g.quadraticCurveTo(-17, 4.4, -13.5, 5.6)
+  g.bezierCurveTo(-9, 8.4, -2, 8.6, 2, 6.6)
+  g.quadraticCurveTo(5, 4.6, 5.2, 0.6)
+  g.closePath()
+  g.fillStyle = metal(g, pal, -12, 0, 9, P.a); g.fill(); outline(g, pal, 0.75)
+  // chest plate edge, abdominal bands, belt
+  g.strokeStyle = pal.line; g.lineWidth = 0.5
+  g.beginPath(); g.moveTo(-10.5, -6.9); g.quadraticCurveTo(-12.2, 0, -10, 7.2); g.stroke()
+  g.beginPath(); g.moveTo(-14.4, -5); g.quadraticCurveTo(-15.4, 0, -14.2, 5.6); g.stroke()
+  g.beginPath(); g.moveTo(-17.6, -4.6); g.quadraticCurveTo(-18.4, 0, -17.4, 4.9); g.stroke()
+  g.beginPath(); g.moveTo(-21, -5.1); g.quadraticCurveTo(-21.8, 0, -21, 4.9); g.lineWidth = 1.4; g.strokeStyle = pal.deep; g.stroke()
+  g.beginPath(); g.moveTo(-21.2, -1); g.lineTo(-21.2, 2.2); glowStroke(g, look.light, 0.9, 3 * s)
+  // livery stripe across the chest
+  g.beginPath(); g.moveTo(-9.2, 6.6); g.quadraticCurveTo(-3, 2.6, 3.6, -4.2)
+  g.strokeStyle = look.livery; g.lineWidth = 1.6; g.stroke()
+  g.beginPath(); g.moveTo(-8.6, 5.6); g.quadraticCurveTo(-3, 2, 3, -4.4); glowStroke(g, look.trimHi, 0.35, 2 * s)
+  // side seam light
+  g.beginPath(); g.moveTo(-26, 1.4); g.quadraticCurveTo(-14, 2.6, -11.2, 1.4); glowStroke(g, look.trim, 0.45, 2.2 * s)
+  // chest glint
+  g.beginPath(); g.moveTo(-7.5, -5.8); g.quadraticCurveTo(-2.5, -7.1, 1.6, -5.2); g.strokeStyle = 'rgba(255,255,255,0.55)'; g.lineWidth = 0.7; g.stroke()
+  g.restore()
+}
+
+function paintPack(g, look, pal, P, s) {
+  g.save(); g.translate(P.sx, P.sy); g.rotate(P.a)
+  plateShadow(g, s, true)
+  g.beginPath()
+  g.moveTo(-3, -6.4); g.lineTo(-4.2, -11.2); g.quadraticCurveTo(-10, -13.2, -16.4, -11.6); g.lineTo(-18.4, -9.6); g.lineTo(-17.4, -6.2); g.quadraticCurveTo(-10, -7.4, -3, -6.4)
+  g.closePath()
+  g.fillStyle = metal(g, pal, -10, -9.5, 4.5, P.a); g.fill(); plateShadow(g, s, false); outline(g, pal, 0.6)
+  // nozzle bell
+  g.beginPath(); g.moveTo(-17.8, -10.8); g.lineTo(-21.2, -11.8); g.lineTo(-21.2, -6.6); g.lineTo(-17.6, -7.2); g.closePath()
+  g.fillStyle = metal(g, pal, -19.5, -9, 3, P.a); g.fill(); outline(g, pal, 0.55)
+  g.beginPath(); g.moveTo(-21.2, -11.4); g.lineTo(-21.2, -7); glowStroke(g, '#7ff6ec', 0.8, 3 * s)
+  g.beginPath(); g.moveTo(-6, -10.4); g.lineTo(-14.4, -11); glowStroke(g, look.trim, 0.45, 2 * s)
+  g.restore()
+  const n = rot(-21.6, -9.2, P.a)
+  return { x: P.sx + n[0], y: P.sy + n[1], ang: P.a + Math.PI }
+}
+
+function legChain(P, hipBody, legA) {
+  const h = rot(hipBody[0], hipBody[1], P.a)
+  const hip = [P.sx + h[0], P.sy + h[1]]
+  const tAng = P.a + Math.PI - legA[0]
+  const knee = [hip[0] + Math.cos(tAng) * 15.5, hip[1] + Math.sin(tAng) * 15.5]
+  const sAng = tAng + legA[1]
+  const ankle = [knee[0] + Math.cos(sAng) * 14.5, knee[1] + Math.sin(sAng) * 14.5]
+  const bAng = sAng + 0.12
+  const toe = [ankle[0] + Math.cos(bAng) * 8, ankle[1] + Math.sin(bAng) * 8]
+  return { hip, knee, ankle, toe, tAng, sAng, bAng }
+}
+
+function paintLeg(g, look, pal, L, s, near) {
+  plateShadow(g, s, near)
+  limb(g, pal, L.hip[0], L.hip[1], L.knee[0], L.knee[1], 7.6, 5.6, 0, { band: 0.62 })
+  plateShadow(g, s, false)
+  limb(g, pal, L.knee[0], L.knee[1], L.ankle[0], L.ankle[1], 5.4, 4.4, 0, { band: 0.5 })
+  // boot thruster pod
+  g.save(); g.translate(L.ankle[0], L.ankle[1]); g.rotate(L.bAng)
+  g.beginPath(); g.moveTo(-1.6, -2.8); g.lineTo(6.2, -2.4); g.lineTo(8.2, -2.9); g.lineTo(8.2, 2.9); g.lineTo(6.2, 2.4); g.lineTo(-1.6, 2.8); g.quadraticCurveTo(-3.2, 0, -1.6, -2.8); g.closePath()
+  g.fillStyle = metal(g, pal, 3, 0, 3.4, L.bAng); g.fill(); outline(g, pal, 0.6)
+  g.beginPath(); g.moveTo(8.2, -2.4); g.lineTo(8.2, 2.4); glowStroke(g, near ? '#ffd28a' : rgba('#ffd28a', 0.5), 0.9, 3 * s)
+  g.beginPath(); g.moveTo(1, -2.6); g.lineTo(5.6, -2.3); glowStroke(g, near ? look.trim : rgba(look.trim, 0.45), 0.45, 2 * s)
+  g.restore()
+  // knee guard
+  g.save(); g.translate(L.knee[0], L.knee[1]); g.rotate(L.tAng)
+  g.beginPath(); g.ellipse(0.2, 0.6, 3.6, 2.9, 0.2, 0, TAU)
+  g.fillStyle = metal(g, pal, 0, 0, 3.2, L.tAng); g.fill(); outline(g, pal, 0.55)
+  g.beginPath(); g.arc(0.8, 1.6, 0.7, 0, TAU); g.save(); g.shadowColor = look.light; g.shadowBlur = near ? 3 * s : 0; g.fillStyle = near ? look.light : rgba(look.light, 0.5); g.fill(); g.restore()
+  g.restore()
+  return { x: L.ankle[0] + Math.cos(L.bAng) * 8.4, y: L.ankle[1] + Math.sin(L.bAng) * 8.4, ang: L.bAng }
+}
+
+function solveArm(S, W, l1, l2, bellyDir) {
+  const dx = W[0] - S[0], dy = W[1] - S[1]
+  const d = Math.min(l1 + l2 - 0.01, Math.max(Math.abs(l1 - l2) + 0.1, Math.hypot(dx, dy)))
+  const th = Math.atan2(dy, dx)
+  const al = Math.acos(Math.max(-1, Math.min(1, (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d))))
+  const e1 = [S[0] + Math.cos(th + al) * l1, S[1] + Math.sin(th + al) * l1]
+  const e2 = [S[0] + Math.cos(th - al) * l1, S[1] + Math.sin(th - al) * l1]
+  const k1 = (e1[0] - S[0]) * bellyDir[0] + (e1[1] - S[1]) * bellyDir[1]
+  const k2 = (e2[0] - S[0]) * bellyDir[0] + (e2[1] - S[1]) * bellyDir[1]
+  return k1 >= k2 ? e1 : e2
+}
+
+function paintFarArm(g, look, pal, P, s) {
+  const o = rot(-1.6, -1.8, P.a)
+  const sh = [P.sx + o[0], P.sy + o[1]]
+  const ua = P.a + P.farArm[0], fa = P.a + P.farArm[1]
+  const el = [sh[0] + Math.cos(ua) * 12.5, sh[1] + Math.sin(ua) * 12.5]
+  const wr = [el[0] + Math.cos(fa) * 11.5, el[1] + Math.sin(fa) * 11.5]
+  limb(g, pal, sh[0], sh[1], el[0], el[1], 5, 4.2, 0, { band: 0.5 })
+  limb(g, pal, el[0], el[1], wr[0], wr[1], 4.2, 4.8, 0, { band: 0.6 })
+  g.save(); g.translate(wr[0], wr[1]); g.rotate(fa)
+  g.beginPath(); g.ellipse(1.6, 0, 2.6, 2.3, 0, 0, TAU); g.fillStyle = metal(g, pal, 1.6, 0, 2.6, fa); g.fill(); outline(g, pal, 0.55)
+  g.restore()
+}
+
+function paintNearArm(g, look, pal, P, s) {
+  const S = [P.sx, P.sy]
+  const E = [EMITTER_X, EMITTER_Y]
+  const dir = Math.atan2(E[1] - S[1], E[0] - S[0])
+  const W = [E[0] - Math.cos(dir) * 4.2, E[1] - Math.sin(dir) * 4.2]
+  const belly = [-Math.sin(P.a), Math.cos(P.a)]
+  const el = solveArm(S, W, 14.5, 13, belly)
+  const faAng = Math.atan2(W[1] - el[1], W[0] - el[0])
+  plateShadow(g, s, true)
+  limb(g, pal, S[0], S[1], el[0], el[1], 5.6, 4.6, 0, { band: 0.55 })
+  plateShadow(g, s, false)
+  // fist tucked under the bracer
+  g.save(); g.translate(W[0], W[1]); g.rotate(faAng)
+  const fy = 3
+  g.beginPath(); g.moveTo(-0.6, 1.2); g.lineTo(3.4, 1.4); g.quadraticCurveTo(4.8, 1.8, 4.4, fy + 1.6); g.quadraticCurveTo(2, fy + 2.8, -0.4, fy + 1.4); g.closePath()
+  g.fillStyle = metal(g, pal, 2, 2.6, 2.6, faAng); g.fill(); outline(g, pal, 0.5)
+  g.restore()
+  plateShadow(g, s, true)
+  limb(g, pal, el[0], el[1], W[0], W[1], 4.6, 5.6, 0, { band: 0.35 })
+  plateShadow(g, s, false)
+  // bracer muzzle and emitter lens
+  g.save(); g.translate(W[0], W[1]); g.rotate(faAng)
+  g.beginPath(); g.moveTo(-0.4, -2.9); g.lineTo(3.4, -2.5); g.lineTo(4.4, -1.9); g.lineTo(4.4, 1.9); g.lineTo(3.4, 2.5); g.lineTo(-0.4, 2.9); g.closePath()
+  g.fillStyle = metal(g, pal, 2, 0, 3, faAng); g.fill(); outline(g, pal, 0.55)
+  g.beginPath(); g.moveTo(0.4, -2.7); g.lineTo(3.2, -2.4); glowStroke(g, look.trim, 0.45, 2 * s)
+  g.restore()
+  g.beginPath(); g.arc(E[0], E[1], 2.1, 0, TAU)
+  const lg = g.createRadialGradient(E[0] - 0.5, E[1] - 0.6, 0.2, E[0], E[1], 2.1)
+  lg.addColorStop(0, '#fffbe8'); lg.addColorStop(0.45, '#ffc463'); lg.addColorStop(1, '#c45a10')
+  g.save(); g.shadowColor = '#ffb547'; g.shadowBlur = 4 * s; g.fillStyle = lg; g.fill(); g.restore()
+  g.lineWidth = 0.7; g.strokeStyle = mixHex(pal.dk, '#000000', 0.2); g.stroke()
+  // pauldron over the shoulder
+  const ua = Math.atan2(el[1] - S[1], el[0] - S[0])
+  g.save(); g.translate(S[0], S[1]); g.rotate(ua)
+  plateShadow(g, s, true)
+  g.beginPath(); g.moveTo(-4.6, -3.6); g.quadraticCurveTo(1.4, -6.2, 6.4, -2.4); g.quadraticCurveTo(7.4, 1.6, 4.4, 3.6); g.quadraticCurveTo(-1.8, 4.8, -5, 1.4); g.quadraticCurveTo(-6, -1.6, -4.6, -3.6); g.closePath()
+  g.fillStyle = metal(g, pal, 0.8, 0, 5.4, ua); g.fill(); plateShadow(g, s, false); outline(g, pal, 0.65)
+  g.beginPath(); g.moveTo(-3.6, 2.2); g.quadraticCurveTo(1.2, 3.8, 5.4, 2.2); g.strokeStyle = look.livery; g.lineWidth = 1.1; g.stroke()
+  g.beginPath(); g.moveTo(-3, -2.8); g.quadraticCurveTo(1, -4.8, 4.6, -2.6); g.strokeStyle = 'rgba(255,255,255,0.6)'; g.lineWidth = 0.6; g.stroke()
+  g.restore()
+}
+
+// Paint the whole figure at loop phase p into g (already transformed to sprite units). Returns live anchors.
+function paintFigure(g, look, pose, p, s) {
+  const P = poseParams(pose, p)
+  const n = rot(0, -1, P.a)
+  const toW = (x, y) => { const r = rot(x, y, P.a); return [P.sx + r[0], P.sy + r[1]] }
+  // far side (dimmed) first
+  paintWing(g, look, look.far, toW(-0.8, -10.2), P.a + Math.PI + P.farSpread, P.farSpread, 0.9, true, s)
+  const farLeg = legChain(P, [-23, -0.6], P.leg2)
+  const bootFar = paintLeg(g, look, look.far, farLeg, s, false)
+  if (!P.farFront) paintFarArm(g, look, look.far, P, s)
+  paintTorso(g, look, look.armor, P, s)
+  const pack = paintPack(g, look, look.armor, P, s)
+  const nearLeg = legChain(P, [-24, 0.8], P.leg)
+  const bootNear = paintLeg(g, look, look.armor, nearLeg, s, true)
+  paintWing(g, look, look.armor, toW(-6.4, -9.2), P.a + Math.PI + P.spread, P.spread, 1, false, s)
+  const neckA = toW(2, -1.2), head = toW(10.6, -3.2)
+  limb(g, look.armor, neckA[0], neckA[1], head[0] - n[0], head[1] - n[1], 4.4, 4, 0)
+  const visor = paintHead(g, look, look.armor, head[0], head[1], P.head, s)
+  if (P.farFront) { plateShadow(g, s, true); paintFarArm(g, look, look.mid, P, s); plateShadow(g, s, false) }
+  paintNearArm(g, look, look.armor, P, s)
+  return { boots: [bootFar, bootNear], pack, visor }
+}
+
+// ---------- live glow sprites ----------
+
+function makeCanvas(doc, w, h) {
+  try {
+    const c = doc && typeof doc.createElement === 'function' ? doc.createElement('canvas') : null
+    if (!c) return null
+    c.width = w; c.height = h
+    const g = c.getContext && c.getContext('2d')
+    return g ? { c, g } : null
+  } catch { return null }
+}
+
+const GLOW_COLORS = { amber: ['#fff4d6', '#ffb547', '#ff7a1a'], teal: ['#e9fffd', '#45efe0', '#0e8f9e'], alarm: ['#fff0e8', '#ff6a3d', '#b3200f'] }
+
+function paintGlow(g, cx, cy, r, kind) {
+  const col = GLOW_COLORS[kind] || GLOW_COLORS.amber
+  const gr = g.createRadialGradient(cx, cy, 0, cx, cy, r)
+  gr.addColorStop(0, rgba(col[0], 1)); gr.addColorStop(0.18, rgba(col[1], 0.85)); gr.addColorStop(0.5, rgba(col[2], 0.28)); gr.addColorStop(1, rgba(col[2], 0))
+  g.fillStyle = gr; g.beginPath(); g.arc(cx, cy, r, 0, TAU); g.fill()
+}
+
+function paintPlume(g, len, half, kind) {
+  const col = GLOW_COLORS[kind] || GLOW_COLORS.amber
+  const drop = (w, h, a0, a1, c0, c1) => {
+    g.beginPath(); g.moveTo(0, -h); g.bezierCurveTo(w * 0.3, -h, w * 0.62, -h * 0.4, w, 0); g.bezierCurveTo(w * 0.62, h * 0.4, w * 0.3, h, 0, h); g.quadraticCurveTo(-h * 0.5, 0, 0, -h); g.closePath()
+    const gr = g.createLinearGradient(0, 0, w, 0); gr.addColorStop(0, rgba(c0, a0)); gr.addColorStop(0.55, rgba(c1, a1)); gr.addColorStop(1, rgba(c1, 0)); g.fillStyle = gr; g.fill()
+  }
+  drop(len, half, 0.5, 0.18, col[2], col[2])
+  drop(len * 0.72, half * 0.62, 0.85, 0.4, col[1], col[2])
+  drop(len * 0.38, half * 0.34, 1, 0.6, col[0], col[1])
+}
+
+function noise(t, k) { return 0.5 + 0.25 * Math.sin(t * 0.037 + k) + 0.25 * Math.sin(t * 0.0113 + k * 2.3) * Math.sin(t * 0.071 + k) }
+
+// ---------- public factory ----------
+
+function createFlyer(doc, character) {
+  const look = LOOKS[character] || LOOKS.kestrel
+  let disposed = false
+  let scale = 0
+  let budget = 32
+  const frames = new Map() // key -> { canvas|null, anchors }
+  let work = null // one shared scratch canvas: the figure is painted here, then copied with its rim
+  const sprites = {} // glow / plume sprites keyed by name; null when canvases are unavailable
+
+  const free = f => { if (f && f.canvas) { f.canvas.width = 0; f.canvas.height = 0 } }
+  const clearFrames = () => { for (const f of frames.values()) free(f); frames.clear() }
+
+  function sprite(name) {
+    if (name in sprites) return sprites[name]
+    const [type, kind] = name.split(':')
+    let made = null
+    if (type === 'glow') { made = makeCanvas(doc, 64, 64); if (made) paintGlow(made.g, 32, 32, 32, kind) }
+    else { made = makeCanvas(doc, 128, 40); if (made) { made.g.translate(4, 20); paintPlume(made.g, 122, 18, kind) } }
+    sprites[name] = made ? made.c : null
+    return sprites[name]
+  }
+
+  function glow(ctx, kind, x, y, r, alpha) {
+    if (!(r > 0) || !(alpha > 0)) return
+    const sp = sprite('glow:' + kind)
+    ctx.globalAlpha = Math.min(1, alpha)
+    if (sp) ctx.drawImage(sp, x - r, y - r, r * 2, r * 2)
+    else paintGlow(ctx, x, y, r, kind)
+  }
+
+  function plume(ctx, kind, a, len, half, alpha) {
+    if (!a || !(len > 0)) return
+    ctx.save(); ctx.translate(a.x, a.y); ctx.rotate(a.ang); ctx.globalAlpha = Math.min(1, alpha)
+    const sp = sprite('plume:' + kind)
+    if (sp) ctx.drawImage(sp, -len * 4 / 122, -half * 20 / 18, len * 128 / 122, half * 40 / 18)
+    else paintPlume(ctx, len, half, kind)
+    ctx.restore()
+  }
+
+  function targetScale(ctx) {
+    let m = null
+    try { m = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null } catch { m = null }
+    const raw = m ? Math.hypot(m.a, m.b) : 2
+    return Math.max(1, Math.min(2.5, Math.ceil((Number.isFinite(raw) ? raw : 2) * 2) / 2))
+  }
+
+  function frame(pose, index, p, s) {
+    if (s !== scale) {
+      clearFrames(); scale = s
+      const bytes = Math.ceil(MARGIN * 2 * s) ** 2 * 4
+      budget = Math.max(16, Math.min(64, Math.floor(FRAME_BUDGET_BYTES / bytes)))
+    }
+    const key = pose + index
+    const hit = frames.get(key)
+    if (hit) { frames.delete(key); frames.set(key, hit); return hit }
+    const px = Math.ceil(MARGIN * 2 * s)
+    const made = makeCanvas(doc, px, px)
+    if (!made) return null
+    if (!work || work.c.width !== px) { if (work) { work.c.width = 0; work.c.height = 0 } work = makeCanvas(doc, px, px) }
+    let anchors
+    try {
+      if (work) {
+        work.g.setTransform(1, 0, 0, 1, 0, 0); work.g.clearRect(0, 0, px, px)
+        work.g.setTransform(s, 0, 0, s, MARGIN * s, MARGIN * s)
+        anchors = paintFigure(work.g, look, pose, p, s)
+        made.g.shadowColor = RIM; made.g.shadowBlur = 1.5 * s
+        made.g.drawImage(work.c, 0, 0)
+        made.g.shadowColor = 'transparent'; made.g.shadowBlur = 0
+      } else {
+        made.g.setTransform(s, 0, 0, s, MARGIN * s, MARGIN * s)
+        anchors = paintFigure(made.g, look, pose, p, s)
+      }
+    } catch { return null }
+    const f = { canvas: made.c, anchors }
+    frames.set(key, f)
+    while (frames.size > budget) { const k = frames.keys().next().value; free(frames.get(k)); frames.delete(k) }
+    return f
+  }
+
+  // alpha (0..1, default 1) fades the whole figure, e.g. for motion afterimages.
+  function draw(ctx, pose, time, alpha) {
+    const alphaK = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1
+    if (disposed || !ctx || alphaK <= 0) return
+    const name = Object.prototype.hasOwnProperty.call(POSE_SPEC, pose) ? pose : 'idle'
+    const spec = POSE_SPEC[name]
+    const t = Number.isFinite(time) ? time : 0
+    const index = Math.floor(frac(t / spec.period) * spec.frames) % spec.frames
+    const p = index / spec.frames * TAU
+    const s = targetScale(ctx)
+    ctx.save()
+    try {
+      let bob = spec.bob * Math.sin(t / spec.bobPeriod * TAU)
+      let jx = 0
+      if (name === 'error') { jx = (noise(t, 3) - 0.5) * 1.4; bob = (noise(t, 7) - 0.5) * 1.4 }
+      ctx.translate(jx, bob)
+      const f = frame(name, index, p, s)
+      const sputter = name === 'error' ? (noise(t * 3, 1) > 0.45 ? 1 : 0.25) : 1
+      const flick = k => 0.82 + 0.36 * noise(t, k)
+      if (f) {
+        const A = f.anchors
+        ctx.globalCompositeOperation = 'lighter'
+        const thrust = spec.thrust * sputter
+        plume(ctx, 'amber', A.boots[0], (6 + 15 * thrust) * flick(1) * 0.85, 2.6, 0.55 * alphaK)
+        plume(ctx, 'amber', A.boots[1], (6 + 17 * thrust) * flick(2), 2.9, 0.9 * alphaK)
+        plume(ctx, 'teal', A.pack, (5 + 16 * spec.pack * sputter) * flick(4), 3.6, 0.8 * alphaK)
+        ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = alphaK
+        if (ctx.imageSmoothingEnabled !== undefined) { ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high' }
+        ctx.drawImage(f.canvas, -MARGIN, -MARGIN, MARGIN * 2, MARGIN * 2)
+      } else {
+        // No offscreen canvas available: paint directly (uncached, slower but correct).
+        ctx.save(); ctx.globalAlpha = alphaK; const A = paintFigure(ctx, look, name, p, s); ctx.restore()
+        ctx.globalCompositeOperation = 'lighter'
+        plume(ctx, 'amber', A.boots[1], (6 + 17 * spec.thrust * sputter) * flick(2), 2.9, 0.9 * alphaK)
+        plume(ctx, 'teal', A.pack, (5 + 16 * spec.pack * sputter) * flick(4), 3.6, 0.8 * alphaK)
+        ctx.globalCompositeOperation = 'source-over'
+      }
+      const A = f ? f.anchors : null
+      ctx.globalCompositeOperation = 'lighter'
+      // nozzle heat
+      if (A) { for (const b of A.boots) glow(ctx, 'amber', b.x, b.y, 3.2 + 2 * spec.thrust, 0.55 * sputter * alphaK) }
+      // emitter charge
+      let e = spec.glow
+      if (name === 'send') e = 0.75 + 0.5 * Math.max(0, Math.sin(frac(t / spec.period) * TAU))
+      else if (name === 'stream') e = 0.65 + 0.25 * noise(t * 2, 5)
+      else if (name === 'typing') e = 0.45 + 0.2 * noise(t * 2, 9)
+      else if (name === 'error') e = noise(t * 4, 2) > 0.5 ? 0.35 : 0.05
+      glow(ctx, name === 'error' ? 'alarm' : 'amber', EMITTER_X, EMITTER_Y, 4 + 9 * e, (0.35 + 0.6 * e) * alphaK)
+      // visor
+      if (A) {
+        const vk = name === 'error' ? 'alarm' : look.visorGlow
+        const va = name === 'error' ? (noise(t * 5, 4) > 0.5 ? 0.9 : 0.15) : name === 'thinking' ? 0.3 + 0.3 * (0.5 + 0.5 * Math.sin(t / 380)) : name === 'complete' ? 0.75 : 0.35
+        glow(ctx, vk, A.visor.x, A.visor.y, 5, va * alphaK)
+      }
+    } finally {
+      ctx.restore()
+    }
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    clearFrames()
+    if (work) { work.c.width = 0; work.c.height = 0; work = null }
+    for (const k of Object.keys(sprites)) { const c = sprites[k]; if (c) { c.width = 0; c.height = 0 } delete sprites[k] }
+  }
+
+  return { draw, dispose }
+}
+
+return Object.freeze({ createFlyer })
+})()
+// Agent Deck flight engine: one click-through, aria-hidden canvas layer that flies the companion
+// and paints its effects. Dependency-free; the only import is the art module. All positions are
+// viewport CSS pixels. Never reads or writes page text; never takes focus or pointer input.
+// createFlight(doc, options) -> { cue(pose, point), avoid(rects), dispose() }; avoid() takes the boxes the
+// resting flyer must keep off (newest reply, prompt, composer) and moves it clear, or to the edge.
+
+
+const POSES = ['idle', 'typing', 'send', 'thinking', 'stream', 'complete', 'error']
+const SIZES = { small: 56, medium: 76, large: 100 }
+const ACTIVITY = {
+  subtle: { sparks: 6, cap: 24, burstMs: 900, speed: 0.55, bob: 2, trail: false, finale: 'hop' },
+  normal: { sparks: 12, cap: 64, burstMs: 450, speed: 0.8, bob: 3.5, trail: false, finale: 'roll' },
+  cinematic: { sparks: 22, cap: 140, burstMs: 260, speed: 1.05, bob: 5, trail: true, finale: 'loop' },
+}
+const MOVING_MS = 1000 / 30 // flight, patrol, effects
+const HOVER_MS = 1000 / 15 // perched near a target
+const IDLE_MS = 1000 / 8 // idle breathing, then full rest
+const IDLE_ANIM_MS = 6000
+const EARLY_MS = 4 // tolerance when a frame arrives slightly early
+const MAX_DPR = 2
+const MAX_PIXELS = 4000000
+const MAX_BOLTS = 6
+const MAX_RINGS = 8
+const MAX_VOICES = 6
+// Clearance: half-extents of the painted figure (fraction of size), the gap kept around text the resting
+// flyer must not cover, and the edge retreat (how close to the right edge its centre may sit, partly off screen).
+const BODY_W = 0.46
+const BODY_H = 0.48
+const KEEP_PAD = 10
+const MAX_KEEP = 6
+const TUCK = 0.12
+const HOLD = { send: 650, complete: 1300, error: 1400, typing: 4500, stream: 15000, thinking: 120000 }
+const QUALITY = [{ dpr: 1, particles: 0.35 }, { dpr: 1.5, particles: 0.6 }, { dpr: MAX_DPR, particles: 1 }]
+const BUDGET_MS = 8
+const COLOR = { teal: '#3fe0d0', amber: '#ffb347', hot: '#fff1c9', err: '#ff5d4a', ember: '#ff8a3d', smoke: '#6b7480' }
+const SOUNDS = {
+  send: [{ type: 'triangle', f0: 740, f1: 370, dur: 0.14, peak: 0.6, at: 0 }],
+  tick: [{ type: 'sine', f0: 1320, f1: 1180, dur: 0.05, peak: 0.25, at: 0 }],
+  complete: [{ type: 'sine', f0: 660, f1: 660, dur: 0.12, peak: 0.45, at: 0 }, { type: 'sine', f0: 990, f1: 990, dur: 0.16, peak: 0.45, at: 0.09 }],
+  error: [{ type: 'sine', f0: 220, f1: 150, dur: 0.22, peak: 0.5, at: 0 }],
+}
+const SOUND_GAP = { send: 200, tick: 700, complete: 400, error: 400 }
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+const ease = p => (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2)
+const pick = (v, table, fallback) => (Object.prototype.hasOwnProperty.call(table, v) ? v : fallback)
+
+function normalizeOptions(o) {
+  const src = o && typeof o === 'object' ? o : {}
+  return {
+    character: src.character === 'aurora' ? 'aurora' : 'kestrel',
+    size: pick(src.size, SIZES, 'medium'),
+    activity: pick(src.activity, ACTIVITY, 'normal'),
+    sound: src.sound === true,
+  }
+}
+
+function seeded(seed) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function inertHandle() {
+  const h = { cue() {}, avoid() {}, dispose() {} }
+  Object.defineProperty(h, 'inspect', { value: () => ({ inert: true, disposed: true }) })
+  return h
+}
+
+function createFlight(doc, options) {
+  let win, host
+  try {
+    if (!doc || typeof doc.createElement !== 'function') return inertHandle()
+    win = doc.defaultView || null
+    host = doc.body || doc.documentElement
+  } catch { return inertHandle() }
+  if (!host || typeof host.appendChild !== 'function') return inertHandle()
+
+  const opt = normalizeOptions(options)
+  const act = ACTIVITY[opt.activity]
+  const G = win || {}
+  const fn = (o, k) => (o && typeof o[k] === 'function' ? o[k].bind(o) : null)
+  const perf = G.performance
+  const clock = perf && typeof perf.now === 'function' ? () => perf.now() : () => Date.now()
+  const setT = fn(G, 'setTimeout') || (typeof setTimeout === 'function' ? setTimeout : null)
+  const clearT = fn(G, 'clearTimeout') || (typeof clearTimeout === 'function' ? clearTimeout : null)
+  const raf = fn(G, 'requestAnimationFrame')
+  const caf = fn(G, 'cancelAnimationFrame')
+  const rand = seeded(0x5eed1e)
+
+  // ── surface ──
+  let layer = null, canvas = null, ctx = null
+  try {
+    layer = doc.createElement('div')
+    canvas = doc.createElement('canvas')
+    ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null
+  } catch { ctx = null }
+  if (!layer || !canvas || !ctx) return inertHandle()
+  const attr = (el, k, v) => { try { el.setAttribute(k, v) } catch {} }
+  attr(layer, 'aria-hidden', 'true')
+  attr(layer, 'inert', '')
+  attr(layer, 'data-agent-deck-flight', '')
+  attr(canvas, 'aria-hidden', 'true')
+  try { layer.inert = true } catch {}
+  try {
+    Object.assign(layer.style, { position: 'fixed', top: '0', left: '0', right: '0', bottom: '0', pointerEvents: 'none', zIndex: '35', overflow: 'hidden', contain: 'strict', userSelect: 'none' })
+    Object.assign(canvas.style, { position: 'absolute', top: '0', left: '0', width: '100%', height: '100%', display: 'block', pointerEvents: 'none' })
+  } catch {}
+  try {
+    layer.appendChild(canvas)
+    host.appendChild(layer)
+  } catch {
+    try { layer.parentNode && layer.parentNode.removeChild(layer) } catch {}
+    return inertHandle()
+  }
+
+  // ── art ──
+  let sprite = null
+  try {
+    const made = typeof Art.createFlyer === 'function' ? Art.createFlyer(doc, opt.character) : null
+    if (made && typeof made.draw === 'function') sprite = made
+  } catch { sprite = null }
+
+  // ── environment listeners (every one is tracked for dispose) ──
+  const listeners = []
+  const listen = (target, type, handler, opts) => {
+    if (!target) return
+    try {
+      if (typeof target.addEventListener === 'function') { target.addEventListener(type, handler, opts || false); listeners.push([target, type, handler, false]) }
+      else if (type === 'change' && typeof target.addListener === 'function') { target.addListener(handler); listeners.push([target, type, handler, true]) }
+    } catch {}
+  }
+  let mq = null
+  try { mq = typeof G.matchMedia === 'function' ? G.matchMedia('(prefers-reduced-motion: reduce)') : null } catch { mq = null }
+  let reduced = !!(mq && mq.matches)
+  const isHidden = () => { try { return doc.visibilityState === 'hidden' || doc.hidden === true } catch { return false } }
+  let hidden = isHidden()
+
+  // ── state ──
+  const t0 = clock()
+  let vw = 800, vh = 600, scale = 1, size = SIZES[opt.size], quality = 2, needResize = false
+  const st = {
+    pose: 'idle', deadline: 0, rest: false, point: null,
+    x: 0, y: 0, vx: 0, vy: 0, face: 1, facing: 1, angle: 0,
+    path: null, patrol: null, maneuver: null,
+    nextBurst: 0, pendingBurst: null, retargetAt: -1e9,
+  }
+  const particles = [], bolts = [], rings = []
+  let keep = [] // keep-out boxes (padded) from avoid(): text the perched or idle flyer must not cover
+  let prevBounds = null, bounds = null
+  let rafId = 0, timerId = 0, timerDue = 0, lastFrame = 0, hadFrame = false, dirty = true
+  let frames = 0, errors = 0, slowEma = 0, budgetFrames = 0, artFailed = false, disposed = false
+  let audio = null, master = null, soundsPlayed = 0
+  const voices = new Set()
+  const lastSound = {}
+
+  function viewport() {
+    let w = Number(G.innerWidth), h = Number(G.innerHeight)
+    if (!(w > 0) || !(h > 0)) {
+      const de = doc.documentElement
+      w = (de && de.clientWidth) || 800
+      h = (de && de.clientHeight) || 600
+    }
+    return { w: Math.min(w, 16384), h: Math.min(h, 16384) }
+  }
+  function applyResize() {
+    needResize = false
+    const v = viewport()
+    vw = v.w; vh = v.h
+    size = SIZES[opt.size] * (vw < 560 ? 0.8 : 1)
+    const dpr = Number(G.devicePixelRatio) > 0 ? Number(G.devicePixelRatio) : 1
+    let s = Math.min(dpr, QUALITY[quality].dpr)
+    if (vw * vh * s * s > MAX_PIXELS) s = Math.sqrt(MAX_PIXELS / (vw * vh))
+    scale = s
+    const w = Math.max(1, Math.round(vw * s)), h = Math.max(1, Math.round(vh * s))
+    if (canvas.width !== w) canvas.width = w
+    if (canvas.height !== h) canvas.height = h
+    prevBounds = null
+    // Keep everything that is anchored somewhere inside the new viewport.
+    const c = clampPos({ x: st.x, y: st.y }, true); st.x = c.x; st.y = c.y
+    if (st.point) st.point = clampPoint(st.point)
+    if (st.path) { const e = clampPos({ x: st.path.x1, y: st.path.y1 }, true); st.path.x1 = e.x; st.path.y1 = e.y }
+    if (st.patrol) {
+      Object.assign(st.patrol, patrolShape(st.patrol))
+      if (!(st.patrol.rx > 0)) { st.x = st.patrol.cx; st.y = st.patrol.cy; st.patrol = null }
+    }
+  }
+  // `tuck` allows the edge retreat: the centre may sit near the right edge with part of the figure off screen.
+  function clampPos(p, tuck) {
+    const m = size * 0.55, mr = tuck ? size * TUCK : m
+    return { x: clamp(p.x, Math.min(m, vw / 2), Math.max(vw - mr, vw / 2)), y: clamp(p.y, Math.min(m, vh / 2), Math.max(vh - m, vh / 2)) }
+  }
+  const clampPoint = p => ({ x: clamp(p.x, 0, vw), y: clamp(p.y, 0, vh) })
+  const home = () => clearSpot({ x: vw - size * 0.7 - 12, y: vh * 0.6 })
+  function perch(p) {
+    const side = p.x > vw * 0.62 ? -1 : 1
+    return clearSpot({ x: p.x + side * size * 1.05, y: p.y - size * 0.85 })
+  }
+
+  // ── clearance: keep the resting flyer off the newest reply and the composer ──
+  function setKeep(rects) {
+    const next = []
+    for (const r of Array.isArray(rects) ? rects : []) {
+      if (next.length >= MAX_KEEP) break
+      if (!r || typeof r !== 'object') continue
+      const l = Number(r.left), t = Number(r.top)
+      const rr = r.right != null ? Number(r.right) : l + Number(r.width)
+      const b = r.bottom != null ? Number(r.bottom) : t + Number(r.height)
+      if (![l, t, rr, b].every(Number.isFinite) || rr <= l || b <= t) continue
+      next.push({ l: l - KEEP_PAD, t: t - KEEP_PAD, r: rr + KEEP_PAD, b: b + KEEP_PAD })
+    }
+    const same = next.length === keep.length && next.every((k, i) => Math.abs(k.l - keep[i].l) + Math.abs(k.t - keep[i].t) + Math.abs(k.r - keep[i].r) + Math.abs(k.b - keep[i].b) < 2)
+    keep = next
+    return !same
+  }
+  // Area (CSS px²) of keep-out boxes under a figure box centred at (x, y) with half-extents hx, hy.
+  function covered(x, y, hx, hy) {
+    let a = 0
+    for (const k of keep) {
+      const w = Math.min(x + hx, k.r) - Math.max(x - hx, k.l), h = Math.min(y + hy, k.b) - Math.max(y - hy, k.t)
+      if (w > 0 && h > 0) a += w * h
+    }
+    return a
+  }
+  // The nearest spot to `want` where the figure (widened by ex, ey for a patrol sweep) covers no keep-out box.
+  // When no such spot exists, retreat to the right edge (part of the figure off screen) or take the least cover.
+  function clearSpot(want, ex = 0, ey = 0) {
+    const w = clampPos(want)
+    if (!keep.length) return w
+    const hx = size * BODY_W + ex, hy = size * BODY_H + ey
+    if (covered(w.x, w.y, hx, hy) <= 0) return w
+    let best = w, bestScore = Infinity
+    const consider = (x, y, extra) => {
+      // Vertical moves count more: in a chat column the free space is beside the text, not above it.
+      const score = covered(x, y, hx, hy) * 6 + Math.hypot(x - w.x, (y - w.y) * 1.6) + extra
+      if (score < bestScore) { bestScore = score; best = { x, y } }
+    }
+    for (const k of keep) {
+      for (const [x, y] of [[k.r + hx, w.y], [k.l - hx, w.y], [w.x, k.t - hy], [w.x, k.b + hy]]) {
+        const c = clampPos({ x: clamp(x, ex, vw - ex), y: clamp(y, ey, vh - ey) })
+        consider(c.x, c.y, 0)
+      }
+    }
+    const m = size * 0.55, step = Math.max(10, size * 0.3)
+    const x0 = Math.min(m + ex, vw / 2), x1 = Math.max(vw - m - ex, vw / 2)
+    const y0 = Math.min(m + ey, vh / 2), y1 = Math.max(vh - m - ey, vh / 2)
+    const xt = Math.max(vw - size * TUCK - ex, vw / 2)
+    for (let y = y0; y <= y1 + 0.01; y += step) {
+      for (let x = x0; x <= x1 + 0.01; x += step) consider(x, y, 0)
+      consider(xt, y, size * 0.8)
+    }
+    return best
+  }
+  // New keep-out boxes: move the flyer (or its destination, or its patrol) only if it now covers one.
+  function refit(t) {
+    // A send is a short action in place; the patrol that follows is fitted clear of the new boxes.
+    if (!keep.length || st.pose === 'send') return false
+    const hx = size * BODY_W, hy = size * BODY_H
+    if (st.path) {
+      const P = st.path
+      if (covered(P.x1, P.y1, hx, hy) <= 0) return false
+      flyTo(clearSpot({ x: P.x1, y: P.y1 }), t)
+      return true
+    }
+    if (st.patrol) {
+      const P = st.patrol
+      if (covered(P.cx, P.cy, hx + P.rx, hy + P.ry / 2) <= 0) return false
+      const shape = patrolShape({ cx: P.cx, cy: P.cy })
+      const dur = flyTo({ x: shape.cx, y: shape.cy }, t)
+      st.patrol = shape.rx > 0 && !reduced ? { ...shape, t0: t + dur, period: P.period } : null
+      return true
+    }
+    if (covered(st.x, st.y, hx, hy) <= 0) return false
+    flyTo(clearSpot({ x: st.x, y: st.y }), t)
+    return true
+  }
+  function cleanPoint(point) {
+    if (!point || typeof point !== 'object') return null
+    const x = Number(point.x), y = Number(point.y)
+    return Number.isFinite(x) && Number.isFinite(y) ? clampPoint({ x, y }) : null
+  }
+
+  // ── motion ──
+  function flyTo(target, t) {
+    const dx = target.x - st.x, dy = target.y - st.y, d = Math.hypot(dx, dy)
+    if (reduced || d < 1) { st.x = target.x; st.y = target.y; st.path = null; return 0 }
+    const dur = clamp(d / act.speed, 280, 1300)
+    // Bow the curve upward, and blend in current velocity so retargets stay smooth.
+    let nx = -dy / d, ny = dx / d
+    if (ny > 0) { nx = -nx; ny = -ny }
+    const arc = clamp(d * 0.28, 20, 180)
+    let cx = (st.x + target.x) / 2 + nx * arc, cy = (st.y + target.y) / 2 + ny * arc
+    if (Math.hypot(st.vx, st.vy) > 0.05) { cx = (cx + st.x + st.vx * dur * 0.33) / 2; cy = (cy + st.y + st.vy * dur * 0.33) / 2 }
+    cx = clamp(cx, -size, vw + size); cy = clamp(cy, -size, vh + size)
+    st.path = { x0: st.x, y0: st.y, cx, cy, x1: target.x, y1: target.y, t0: t, dur }
+    return dur
+  }
+  function snapPath() {
+    if (st.path) { st.x = st.path.x1; st.y = st.path.y1; st.path = null }
+  }
+  function patrolShape(c) {
+    const narrow = vw < 560
+    const rx = Math.min(vw * (narrow ? 0.18 : 0.22), size * 2.2), ry = Math.min(vh * 0.1, size * 0.9)
+    const cc = clampPos({ x: clamp(c.cx, rx + size * 0.6, vw - rx - size * 0.6), y: clamp(c.cy, ry + size * 0.6, vh - ry - size * 0.6) })
+    if (!keep.length) return { cx: cc.x, cy: cc.y, rx, ry }
+    // Keep the whole sweep clear: try the full loop, then a half loop, then a plain hover.
+    for (const k of [1, 0.5, 0]) {
+      const spot = clearSpot({ x: cc.x, y: cc.y }, rx * k, (ry * k) / 2)
+      if (k === 0 || covered(spot.x, spot.y, size * BODY_W + rx * k, size * BODY_H + (ry * k) / 2) <= 0) return { cx: spot.x, cy: spot.y, rx: rx * k, ry: ry * k }
+    }
+    return { cx: cc.x, cy: cc.y, rx, ry }
+  }
+  function enterPatrol(p, t) {
+    setPose('thinking', t)
+    const base = p ? { cx: p.x, cy: p.y - size * 1.6 } : { cx: vw * 0.5, cy: vh * 0.55 }
+    const shape = patrolShape(base)
+    const dur = flyTo({ x: shape.cx, y: shape.cy }, t)
+    st.patrol = reduced || !(shape.rx > 0) ? null : { ...shape, t0: t + dur, period: 5200 / (act.speed / 0.8) }
+    st.deadline = t + HOLD.thinking
+  }
+  function toIdle(t, goHome, p) {
+    setPose('idle', t)
+    const dur = p ? flyTo(perch(p), t) : goHome ? flyTo(home(), t) : 0
+    st.deadline = t + dur + IDLE_ANIM_MS
+  }
+  function setPose(pose, t) {
+    if (st.pose === 'stream' && pose !== 'stream') st.pendingBurst = null
+    st.pose = pose
+    st.rest = false
+    st.patrol = null
+    st.maneuver = null
+    st.deadline = 0
+    void t
+  }
+
+  // ── effects ──
+  // The wrist emitter (art units 44,-4) for a figure drawn at (x, y) rotated by a.
+  function emitterAt(x, y, a) {
+    const s = size / 100, lx = 44 * st.face * s, ly = -4 * s
+    return { x: x + lx * Math.cos(a) - ly * Math.sin(a), y: y + lx * Math.sin(a) + ly * Math.cos(a) }
+  }
+  const emitter = () => emitterAt(st.x, st.y, st.angle)
+  function fire(p, t, strength, color) {
+    if (reduced || hidden || !p) return
+    const e = emitter()
+    const d = Math.hypot(p.x - e.x, p.y - e.y)
+    const lift = clamp(d * 0.18, 8, 70)
+    if (bolts.length >= MAX_BOLTS) bolts.shift()
+    // Travel slow enough to be seen (several frames even at 15fps), then an afterglow that retracts and fades.
+    bolts.push({ x0: e.x, y0: e.y, cx: (e.x + p.x) / 2, cy: Math.min(e.y, p.y) - lift, lift, x1: p.x, y1: p.y, t0: t, dur: clamp(d / 1.25, 200, 420), fade: Math.round(280 * strength * strength), hit: false, strength, color })
+  }
+  function impact(x, y, strength, palette) {
+    if (reduced || hidden) return
+    if (rings.length >= MAX_RINGS) rings.shift()
+    rings.push({ x, y, t0: lastFrame, dur: 420, r: size * 0.42 * strength, color: palette[0] })
+    const cap = Math.max(4, Math.round(act.cap * QUALITY[quality].particles))
+    const n = Math.min(cap, Math.max(1, Math.round(act.sparks * strength * QUALITY[quality].particles)))
+    while (particles.length + n > cap) particles.shift()
+    for (let i = 0; i < n; i++) {
+      const a = rand() * Math.PI * 2, v = 0.08 + rand() * 0.27
+      const life = 280 + rand() * 370
+      particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.05, life, max: life, color: palette[i % palette.length] })
+    }
+  }
+  function puff(x, y, n, palette, t) {
+    if (reduced || hidden) return
+    const cap = Math.max(4, Math.round(act.cap * QUALITY[quality].particles))
+    n = Math.min(n, cap)
+    while (particles.length + n > cap) particles.shift()
+    for (let i = 0; i < n; i++) {
+      const life = 380 + rand() * 420
+      particles.push({ x: x + (rand() - 0.5) * size * 0.3, y, vx: (rand() - 0.5) * 0.06, vy: -0.04 - rand() * 0.06, life, max: life, color: palette[i % palette.length] })
+    }
+    void t
+  }
+  // Still far from where it is flying: stream bursts wait, so they never streak across the page mid-flight.
+  const enRoute = () => !!(st.path && Math.hypot(st.path.x1 - st.x, st.path.y1 - st.y) > size * 1.5)
+  function burst(p, t) {
+    st.pendingBurst = null
+    st.nextBurst = t + act.burstMs
+    if (!p) return
+    fire(p, t, 0.45, COLOR.teal)
+    sound('tick', t)
+  }
+
+  // ── sound (optional, quiet, synthesized, lazily created) ──
+  function sound(kind, t) {
+    if (!opt.sound || disposed || hidden) return
+    if (t - (lastSound[kind] ?? -1e9) < SOUND_GAP[kind]) return
+    if (voices.size >= MAX_VOICES) return
+    lastSound[kind] = t
+    try {
+      if (!audio) {
+        const AC = G.AudioContext || G.webkitAudioContext
+        if (typeof AC !== 'function') { opt.sound = false; return }
+        audio = new AC()
+        master = audio.createGain()
+        master.gain.value = 0.05
+        master.connect(audio.destination)
+      }
+      if (audio.state === 'suspended' && typeof audio.resume === 'function') {
+        const r = audio.resume()
+        if (r && typeof r.catch === 'function') r.catch(() => {})
+      }
+      const now = Number(audio.currentTime) || 0
+      for (const n of SOUNDS[kind]) {
+        const osc = audio.createOscillator(), g = audio.createGain()
+        const at = now + n.at
+        osc.type = n.type
+        osc.frequency.setValueAtTime(n.f0, at)
+        if (n.f1 !== n.f0) osc.frequency.exponentialRampToValueAtTime(n.f1, at + n.dur)
+        g.gain.setValueAtTime(0.0001, at)
+        g.gain.linearRampToValueAtTime(n.peak, at + 0.01)
+        g.gain.exponentialRampToValueAtTime(0.0001, at + n.dur)
+        osc.connect(g)
+        g.connect(master)
+        osc.onended = () => { voices.delete(osc); try { g.disconnect() } catch {} }
+        voices.add(osc)
+        osc.start(at)
+        osc.stop(at + n.dur + 0.02)
+      }
+      soundsPlayed++
+    } catch {}
+  }
+
+  // ── cues ──
+  function cue(pose, point) {
+    if (disposed) return
+    try {
+      if (!POSES.includes(pose)) return
+      if (needResize) applyResize()
+      const t = clock()
+      const p = cleanPoint(point)
+      if (handle(pose, p, t)) { dirty = true; kick() }
+    } catch {}
+  }
+  function handle(pose, p, t) {
+    const moved = (a, b, d) => !a || !b || Math.hypot(a.x - b.x, a.y - b.y) > d
+    switch (pose) {
+      case 'idle':
+        toIdle(t, true, p)
+        return true
+      case 'typing':
+        if (st.pose === 'typing' && (!p || (st.point && !moved(p, st.point, 24)))) { st.deadline = t + HOLD.typing; return false }
+        setPose('typing', t)
+        if (p) { st.point = p; flyTo(perch(p), t) }
+        st.deadline = t + HOLD.typing
+        return true
+      case 'send': {
+        const target = p || st.point
+        setPose('send', t)
+        st.point = target
+        snapPathIfLong(t)
+        if (target) st.facing = target.x >= st.x ? 1 : -1
+        st.maneuver = { kind: 'recoil', t0: t, dur: 220 }
+        fire(target, t, 1, COLOR.amber)
+        sound('send', t)
+        st.deadline = t + HOLD.send
+        return true
+      }
+      case 'thinking':
+        if (st.pose === 'thinking' && (!p || (st.point && !moved(p, st.point, size * 0.8)))) return false
+        if (p) st.point = p
+        enterPatrol(p || st.point, t)
+        return true
+      case 'stream': {
+        const target = p || st.point
+        let changed = false
+        if (st.pose !== 'stream') {
+          setPose('stream', t)
+          st.point = target
+          if (target) flyTo(perch(target), t)
+          st.retargetAt = t
+          changed = true
+        } else if (target && moved(target, st.point, size * 0.5) && t - st.retargetAt > 300) {
+          st.point = target
+          flyTo(perch(target), t)
+          st.retargetAt = t
+          changed = true
+        } else if (target) {
+          st.point = target
+        }
+        st.deadline = t + HOLD.stream
+        if (reduced) return changed
+        if (t >= st.nextBurst && !enRoute()) burst(target, t)
+        else st.pendingBurst = target || st.pendingBurst
+        return true
+      }
+      case 'complete':
+        setPose('complete', t)
+        if (p) st.point = p
+        st.maneuver = { kind: act.finale, t0: t, dur: 1100 }
+        sound('complete', t)
+        st.deadline = t + HOLD.complete
+        return true
+      case 'error':
+        setPose('error', t)
+        if (p) st.point = p
+        st.maneuver = { kind: 'shake', t0: t, dur: 700 }
+        puff(st.x, st.y + size * 0.1, Math.round(act.sparks * 0.8), [COLOR.err, COLOR.smoke, COLOR.ember], t)
+        sound('error', t)
+        st.deadline = t + HOLD.error
+        return true
+    }
+    return false
+  }
+  // Keep-out boxes (viewport CSS px: left/top/right/bottom or width/height) the resting flyer must not cover,
+  // e.g. the newest reply and the composer. Replaces the previous set; an empty list clears it.
+  function avoid(rects) {
+    if (disposed) return
+    try {
+      if (needResize) applyResize()
+      if (!setKeep(rects)) return
+      if (refit(clock())) { dirty = true; kick() }
+    } catch {}
+  }
+  function snapPathIfLong(t) {
+    // A send interrupts any approach: finish where the flyer already is heading if almost there.
+    if (st.path && (t - st.path.t0) / st.path.dur > 0.8) snapPath()
+  }
+  function advanceState(t) {
+    for (let i = 0; i < 4 && st.deadline && t >= st.deadline; i++) {
+      const at = st.deadline
+      switch (st.pose) {
+        case 'send': enterPatrol(st.point, at); break
+        case 'typing': toIdle(at, false); break
+        case 'idle': st.deadline = 0; st.rest = true; break
+        default: toIdle(at, true)
+      }
+    }
+  }
+
+  // ── scheduling: ~30fps when moving, 15fps perched, 8fps idle, nothing at rest/hidden/reduced ──
+  function animating() {
+    return !!(st.path || st.patrol || st.maneuver || particles.length || bolts.length || rings.length || st.pendingBurst)
+  }
+  function nextInterval() {
+    if (dirty) return MOVING_MS
+    if (reduced) return st.deadline ? Math.max(0, st.deadline - lastFrame) : Infinity
+    if (animating()) return MOVING_MS
+    if (st.pose === 'idle') return st.rest ? Infinity : IDLE_MS
+    return HOVER_MS
+  }
+  function cancelScheduled() {
+    if (rafId && caf) { try { caf(rafId) } catch {} }
+    rafId = 0
+    if (timerId && clearT) { try { clearT(timerId) } catch {} }
+    timerId = 0
+  }
+  function requestFrame(t) {
+    if (raf) { try { rafId = raf(tick); return } catch { rafId = 0 } }
+    if (setT) { timerDue = t + 16; timerId = setT(() => { timerId = 0; tick() }, 16) }
+  }
+  function kick() {
+    if (disposed || hidden || rafId) return
+    const t = clock()
+    const iv = nextInterval()
+    if (!Number.isFinite(iv)) { cancelScheduled(); return }
+    const due = hadFrame ? lastFrame + iv : t
+    if (timerId) {
+      if (timerDue <= due + 1) return
+      try { clearT(timerId) } catch {}
+      timerId = 0
+    }
+    const wait = due - t
+    if (wait > 24 && setT) { timerDue = due; timerId = setT(() => { timerId = 0; requestFrame(clock()) }, wait - 12) }
+    else requestFrame(t)
+  }
+  function tick() {
+    rafId = 0
+    if (disposed || hidden) return
+    const t = clock()
+    const iv = nextInterval()
+    if (!Number.isFinite(iv)) return
+    if (hadFrame && t < lastFrame + iv - EARLY_MS) { kick(); return }
+    frame(t)
+    kick()
+  }
+  function frame(t) {
+    // Motion integrates at most 50 ms per frame (no jumps after a stall); effect lifetimes use real time
+    // (up to 250 ms per frame) so sparks still fade on schedule when the renderer runs slowly.
+    const elapsed = hadFrame ? clamp(t - lastFrame, 0, 250) : 16
+    const dt = Math.min(elapsed, 50)
+    hadFrame = true
+    lastFrame = t
+    dirty = false
+    frames++
+    try {
+      if (needResize) applyResize()
+      advanceState(t)
+      step(t, dt, elapsed)
+      const b = clock()
+      render(t)
+      budget(clock() - b)
+      errors = 0
+    } catch {
+      if (++errors >= 3) dispose()
+    }
+  }
+  function budget(ms) {
+    if (!(ms >= 0) || !animating()) return
+    slowEma = slowEma ? slowEma * 0.8 + ms * 0.2 : ms
+    budgetFrames++
+    if (slowEma > BUDGET_MS && budgetFrames > 20 && quality > 0) {
+      quality--
+      budgetFrames = 0
+      slowEma = 0
+      needResize = true
+      const cap = Math.max(4, Math.round(act.cap * QUALITY[quality].particles))
+      if (particles.length > cap) particles.splice(0, particles.length - cap)
+    }
+  }
+
+  // ── simulation ──
+  function step(t, dt, elapsed = dt) {
+    const px = st.x, py = st.y
+    if (st.path) {
+      const p = (t - st.path.t0) / st.path.dur
+      if (p >= 1) snapPath()
+      else {
+        const e = ease(clamp(p, 0, 1)), u = 1 - e, P = st.path
+        st.x = u * u * P.x0 + 2 * u * e * P.cx + e * e * P.x1
+        st.y = u * u * P.y0 + 2 * u * e * P.cy + e * e * P.y1
+      }
+    } else if (st.patrol && t >= st.patrol.t0) {
+      const P = st.patrol, ph = ((t - P.t0) / P.period) * Math.PI * 2
+      st.x = P.cx + P.rx * Math.sin(ph)
+      st.y = P.cy + (P.ry * Math.sin(2 * ph)) / 2
+    }
+    if (dt > 0) { st.vx = (st.x - px) / dt; st.vy = (st.y - py) / dt }
+    const speed = Math.hypot(st.vx, st.vy)
+    const hop = st.path && Math.hypot(st.path.x1 - st.path.x0, st.path.y1 - st.path.y0) < size * 2.5
+    if (st.point && (st.pose === 'send' || ((st.pose === 'stream' || st.pose === 'typing') && (!st.path || hop)))) {
+      // Face the target for a shot and through short perch hops, so the figure does not flip back and forth.
+      const dx = st.point.x - st.x
+      if (Math.abs(dx) > 4) st.facing = dx > 0 ? 1 : -1
+    } else if (Math.abs(st.vx) > 0.03) st.facing = st.vx > 0 ? 1 : -1
+    else if (st.point && (st.pose === 'typing' || st.pose === 'stream' || st.pose === 'send')) {
+      const dx = st.point.x - st.x
+      if (Math.abs(dx) > 4) st.facing = dx > 0 ? 1 : -1
+    }
+    st.face += (st.facing - st.face) * Math.min(1, dt / 70)
+    if (Math.abs(st.face) < 0.08) st.face = st.facing * 0.08 // never fully edge-on
+    const fs = st.face >= 0 ? 1 : -1
+    const want = clamp(st.vy * 0.9, -0.45, 0.45) * fs
+    st.angle += (want - st.angle) * Math.min(1, dt / 140)
+
+    for (let i = bolts.length - 1; i >= 0; i--) {
+      const b = bolts[i], age = t - b.t0
+      if (!b.hit && age >= b.dur) {
+        b.hit = true
+        impact(b.x1, b.y1, b.strength, b.color === COLOR.amber ? [COLOR.hot, COLOR.amber, COLOR.teal] : [COLOR.teal, COLOR.hot])
+      }
+      if (age >= b.dur + b.fade) bolts.splice(i, 1)
+    }
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const q = particles[i]
+      q.life -= elapsed
+      if (q.life <= 0) { particles.splice(i, 1); continue }
+      q.x += q.vx * dt
+      q.y += q.vy * dt
+      q.vy += 0.00035 * dt
+      const drag = 1 - Math.min(0.5, 0.0022 * dt)
+      q.vx *= drag
+      q.vy *= drag
+    }
+    for (let i = rings.length - 1; i >= 0; i--) if (t - rings[i].t0 >= rings[i].dur) rings.splice(i, 1)
+    if (act.trail && quality > 0 && speed > 0.25 && !reduced) {
+      const cap = Math.max(4, Math.round(act.cap * QUALITY[quality].particles))
+      if (particles.length < cap) {
+        const life = 220 + rand() * 160
+        particles.push({ x: st.x - fs * size * 0.38, y: st.y + size * 0.05, vx: -st.vx * 0.15, vy: 0.02, life, max: life, color: COLOR.ember })
+      }
+    }
+    if (st.pendingBurst && t >= st.nextBurst && !enRoute()) burst(st.pendingBurst, t)
+    const m = st.maneuver
+    if (m && t - m.t0 >= m.dur) {
+      if (m.kind === 'roll' || m.kind === 'loop') impact(st.x, st.y, 0.8, [COLOR.teal, COLOR.amber, COLOR.hot])
+      st.maneuver = null
+    }
+    if (reduced) { st.maneuver = null; st.patrol = null; snapPath() }
+  }
+
+  // ── rendering (dirty-rect clears; one canvas) ──
+  function grow(x, y, r) {
+    if (!bounds) bounds = { x0: x - r, y0: y - r, x1: x + r, y1: y + r }
+    else {
+      if (x - r < bounds.x0) bounds.x0 = x - r
+      if (y - r < bounds.y0) bounds.y0 = y - r
+      if (x + r > bounds.x1) bounds.x1 = x + r
+      if (y + r > bounds.y1) bounds.y1 = y + r
+    }
+  }
+  function render(t) {
+    ctx.setTransform(scale, 0, 0, scale, 0, 0)
+    if (prevBounds) ctx.clearRect(prevBounds.x0 - 4, prevBounds.y0 - 4, prevBounds.x1 - prevBounds.x0 + 8, prevBounds.y1 - prevBounds.y0 + 8)
+    bounds = null
+    // flyer placement with hover bob and maneuver offsets
+    const fs = st.face >= 0 ? 1 : -1
+    let amp = reduced || st.pose === 'error' ? 0 : act.bob
+    if (st.pose === 'idle' && st.deadline) amp *= clamp((st.deadline - t) / 1000, 0, 1)
+    else if (st.pose === 'idle') amp = 0
+    const bx = st.x + Math.sin(t * 0.0021) * amp * 0.4, by = st.y + Math.sin(t * 0.0045) * amp
+    let x = bx, y = by, rot = st.angle
+    const m = st.maneuver
+    const s = size / 100
+    if (m && !reduced) {
+      const p = clamp((t - m.t0) / m.dur, 0, 1)
+      // Roll and loop leave two fading afterimages so the maneuver reads even in a single frame.
+      if ((m.kind === 'roll' || m.kind === 'loop') && sprite && !artFailed) {
+        for (const [lag, alpha] of [[0.2, 0.18], [0.1, 0.36]]) {
+          if (p - lag <= 0 || p >= 1) continue
+          const o = maneuverAt(m, p - lag, t, fs)
+          const g = clampPos({ x: bx + o.dx, y: by + o.dy }, true)
+          ctx.save()
+          ctx.translate(g.x, g.y)
+          ctx.rotate(rot + o.dr)
+          ctx.scale(st.face * s, s)
+          try { sprite.draw(ctx, st.pose, t - t0, alpha) } catch { artFailed = true }
+          ctx.restore()
+          grow(g.x, g.y, size * 0.85)
+        }
+      }
+      const o = maneuverAt(m, p, t, fs)
+      x += o.dx; y += o.dy; rot += o.dr
+      // Swoosh: two arcs sweeping around the figure in the spin direction, so a single frame reads as a spin.
+      if ((m.kind === 'roll' || m.kind === 'loop') && p > 0.04 && p < 0.96) {
+        const k = Math.sin(Math.PI * p), r = size * 0.62, a0 = rot + (m.kind === 'loop' ? -fs : fs) * -0.3
+        const dir = m.kind === 'loop' ? -fs : fs
+        ctx.globalCompositeOperation = 'lighter'
+        ctx.lineCap = 'round'
+        for (const [rr, w, alpha, col, span] of [[r, 3, 0.55, COLOR.teal, 2.4], [r * 0.8, 1.6, 0.4, COLOR.amber, 1.6]]) {
+          ctx.globalAlpha = alpha * k
+          ctx.strokeStyle = col
+          ctx.lineWidth = w
+          ctx.beginPath()
+          ctx.arc(x, y, rr, a0 - dir * span, a0, dir < 0)
+          ctx.stroke()
+        }
+        ctx.globalCompositeOperation = 'source-over'
+        ctx.globalAlpha = 1
+        grow(x, y, r + 4)
+      }
+    }
+    const c = clampPos({ x, y }, true); x = c.x; y = c.y
+    const em = emitterAt(x, y, rot)
+
+    ctx.globalCompositeOperation = 'lighter'
+    for (const r of rings) {
+      const p = clamp((t - r.t0) / r.dur, 0, 1), rad = r.r * (0.3 + p)
+      if (p < 0.3) {
+        ctx.globalAlpha = (1 - p / 0.3) * 0.55
+        ctx.fillStyle = COLOR.hot
+        ctx.beginPath()
+        ctx.arc(r.x, r.y, rad * 0.6, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.globalAlpha = (1 - p) * 0.8
+      ctx.strokeStyle = r.color
+      ctx.lineWidth = 2.5
+      ctx.beginPath()
+      ctx.arc(r.x, r.y, rad, 0, Math.PI * 2)
+      ctx.stroke()
+      grow(r.x, r.y, rad + 3)
+    }
+    for (const b of bolts) {
+      if (!b.hit) { // a travelling bolt stays attached to the drawn hand
+        b.x0 = em.x; b.y0 = em.y
+        b.cx = (em.x + b.x1) / 2; b.cy = Math.min(em.y, b.y1) - b.lift
+      }
+      drawBolt(b, t)
+    }
+    if (reduced && st.point && (st.pose === 'send' || st.pose === 'stream')) {
+      ctx.globalAlpha = 0.55
+      ctx.strokeStyle = st.pose === 'send' ? COLOR.amber : COLOR.teal
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.arc(st.point.x, st.point.y, size * 0.18, 0, Math.PI * 2)
+      ctx.stroke()
+      grow(st.point.x, st.point.y, size * 0.18 + 2)
+    }
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = 1
+
+    ctx.save()
+    ctx.translate(x, y)
+    ctx.rotate(rot)
+    ctx.scale(st.face * s, s)
+    const pose = st.pose
+    if (sprite && !artFailed) {
+      try { sprite.draw(ctx, pose, t - t0) } catch { artFailed = true }
+    }
+    if (!sprite || artFailed) drawFallback(pose)
+    ctx.restore()
+    ctx.globalAlpha = 1
+    ctx.globalCompositeOperation = 'source-over'
+    grow(x, y, size * 0.85)
+
+    if (particles.length) {
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.lineWidth = 1.6
+      ctx.lineCap = 'round'
+      for (const color of [COLOR.hot, COLOR.amber, COLOR.teal, COLOR.err, COLOR.ember, COLOR.smoke]) {
+        for (let band = 0; band < 3; band++) {
+          let any = false
+          for (const q of particles) {
+            if (q.color !== color) continue
+            const f = q.life / q.max
+            if ((f > 0.66 ? 2 : f > 0.33 ? 1 : 0) !== band) continue
+            if (!any) { ctx.beginPath(); any = true }
+            const tx = q.x - q.vx * 18, ty = q.y - q.vy * 18
+            ctx.moveTo(q.x, q.y)
+            ctx.lineTo(tx, ty)
+            // Both ends: fast sparks have tails longer than the clear margin, which used to leave stale dashes.
+            grow(q.x, q.y, 4)
+            grow(tx, ty, 4)
+          }
+          if (any) { ctx.globalAlpha = 0.3 + band * 0.33; ctx.strokeStyle = color; ctx.stroke() }
+        }
+      }
+      ctx.globalAlpha = 1
+      ctx.globalCompositeOperation = 'source-over'
+    }
+    prevBounds = bounds
+  }
+  // A bolt: muzzle flash, a bright head with a long glowing body while it travels, then the body retracts
+  // into the target and fades (strength scales width and afterglow; stream bursts stay lighter than a send).
+  function drawBolt(b, t) {
+    const age = t - b.t0, p = clamp(age / b.dur, 0, 1), k = b.strength
+    const after = age > b.dur ? clamp((age - b.dur) / Math.max(1, b.fade), 0, 1) : 0
+    const at = u => { const v = 1 - u; return { x: v * v * b.x0 + 2 * v * u * b.cx + u * u * b.x1, y: v * v * b.y0 + 2 * v * u * b.cy + u * u * b.y1 } }
+    // A full-strength shot stays connected to the hand for most of the way, so any single frame reads as a shot;
+    // light stream bursts are short darts.
+    const head = p, tail = after > 0 ? after : Math.max(0, p - (0.25 + 0.55 * k * k))
+    if (head - tail > 0.001) {
+      for (const [w, a, col] of [[3 + 8 * k, 0.2, b.color], [1 + 3.5 * k, 0.6, b.color], [1 + 1.2 * k, 0.95, COLOR.hot]]) {
+        ctx.globalAlpha = a * (1 - after)
+        ctx.strokeStyle = col
+        ctx.lineWidth = w
+        ctx.beginPath()
+        for (let i = 0; i <= 8; i++) {
+          const q = at(tail + ((head - tail) * i) / 8)
+          if (i === 0) ctx.moveTo(q.x, q.y)
+          else ctx.lineTo(q.x, q.y)
+          grow(q.x, q.y, w + 2)
+        }
+        ctx.stroke()
+      }
+    }
+    ctx.fillStyle = COLOR.hot
+    if (p < 1) {
+      const q = at(head)
+      ctx.globalAlpha = 0.9
+      ctx.beginPath()
+      ctx.arc(q.x, q.y, 1.5 + 2.5 * k, 0, Math.PI * 2)
+      ctx.fill()
+      grow(q.x, q.y, 6 + 3 * k)
+    }
+    if (age < 160) {
+      const f = 1 - age / 160, r = (3 + 7 * k) * (0.6 + 0.4 * f)
+      ctx.globalAlpha = 0.75 * f
+      ctx.beginPath()
+      ctx.arc(b.x0, b.y0, r, 0, Math.PI * 2)
+      ctx.fill()
+      grow(b.x0, b.y0, r + 2)
+    }
+  }
+  function maneuverAt(m, p, t, fs) {
+    const e = ease(p)
+    if (m.kind === 'roll') return { dx: fs * Math.sin(Math.PI * p) * size * 0.25, dy: -Math.sin(Math.PI * p) * size * 0.6, dr: 2 * Math.PI * p * p * (3 - 2 * p) * fs }
+    if (m.kind === 'loop') { const r = size * 0.9; return { dx: Math.sin(2 * Math.PI * e) * r * fs, dy: -(1 - Math.cos(2 * Math.PI * e)) * r, dr: -2 * Math.PI * e * fs } }
+    if (m.kind === 'hop') return { dx: 0, dy: -Math.sin(Math.PI * p) * size * 0.3, dr: 0 }
+    if (m.kind === 'recoil') return { dx: -fs * Math.sin(Math.PI * p) * size * 0.12, dy: 0, dr: 0 }
+    if (m.kind === 'shake') return { dx: Math.sin(t * 0.09) * (1 - p) * size * 0.08, dy: Math.sin(Math.PI * p) * size * 0.18, dr: 0 }
+    return { dx: 0, dy: 0, dr: 0 }
+  }
+  function drawFallback(pose) {
+    // Minimal stand-in when the art module is missing or fails: graphite body, turquoise visor, amber thruster.
+    ctx.globalAlpha = 1
+    ctx.fillStyle = '#3a4048'
+    ctx.beginPath()
+    ctx.ellipse ? ctx.ellipse(0, 0, 30, 16, 0, 0, Math.PI * 2) : ctx.arc(0, 0, 22, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = pose === 'error' ? COLOR.err : COLOR.teal
+    ctx.beginPath()
+    ctx.arc(18, -6, 6, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = COLOR.amber
+    ctx.beginPath()
+    ctx.arc(-32, 4, 4, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  // ── environment reactions ──
+  const onResize = () => { needResize = true; dirty = true; kick() }
+  const onVisibility = () => {
+    const h = isHidden()
+    if (h === hidden) return
+    hidden = h
+    if (h) {
+      cancelScheduled()
+      particles.length = 0; bolts.length = 0; rings.length = 0
+      st.pendingBurst = null
+      snapPath()
+      if (audio && typeof audio.suspend === 'function') { try { const r = audio.suspend(); if (r && r.catch) r.catch(() => {}) } catch {} }
+    } else {
+      dirty = true
+      kick()
+    }
+  }
+  const onMotion = () => {
+    reduced = !!(mq && mq.matches)
+    if (reduced) { particles.length = 0; bolts.length = 0; rings.length = 0; st.pendingBurst = null; st.patrol = null; st.maneuver = null; snapPath() }
+    dirty = true
+    kick()
+  }
+  listen(G.addEventListener ? G : null, 'resize', onResize, { passive: true })
+  listen(doc, 'visibilitychange', onVisibility)
+  listen(mq, 'change', onMotion)
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    cancelScheduled()
+    for (const [target, type, handler, legacy] of listeners) {
+      try { legacy ? target.removeListener(handler) : target.removeEventListener(type, handler, false) } catch {}
+    }
+    listeners.length = 0
+    particles.length = 0; bolts.length = 0; rings.length = 0
+    st.path = null; st.patrol = null; st.maneuver = null; st.pendingBurst = null
+    keep = []
+    try { sprite && typeof sprite.dispose === 'function' && sprite.dispose() } catch {}
+    sprite = null
+    for (const v of voices) { try { v.onended = null; v.stop(0) } catch {} }
+    voices.clear()
+    if (audio) {
+      try { master && master.disconnect() } catch {}
+      try { const r = audio.close(); if (r && typeof r.catch === 'function') r.catch(() => {}) } catch {}
+    }
+    audio = null; master = null
+    try { canvas.width = 0; canvas.height = 0 } catch {}
+    try { if (layer.parentNode) layer.parentNode.removeChild(layer) } catch {}
+    ctx = null; mq = null; prevBounds = null
+  }
+
+  function inspect() {
+    return {
+      inert: false, disposed, pose: st.pose, rest: st.rest, x: st.x, y: st.y, face: st.face,
+      flying: !!st.path, patrolling: !!st.patrol, maneuver: st.maneuver ? st.maneuver.kind : null,
+      particles: particles.length, bolts: bolts.length, rings: rings.length,
+      particleCap: Math.max(4, Math.round(act.cap * QUALITY[quality].particles)),
+      quality, scale, size, viewport: { w: vw, h: vh }, frames, reduced, hidden,
+      scheduled: !!(rafId || timerId), listeners: listeners.length,
+      artFailed: artFailed || !sprite, sounds: soundsPlayed, voices: voices.size, audio: !!audio,
+      keepOut: keep.length, covered: covered(st.x, st.y, size * BODY_W, size * BODY_H),
+      target: st.path ? { x: st.path.x1, y: st.path.y1 } : st.patrol ? { x: st.patrol.cx, y: st.patrol.cy } : { x: st.x, y: st.y },
+      options: { ...opt },
+    }
+  }
+
+  // ── enter idle on creation ──
+  applyResize()
+  const startAt = home()
+  st.x = startAt.x; st.y = startAt.y
+  st.deadline = t0 + IDLE_ANIM_MS
+  if (!hidden) frame(t0)
+  kick()
+
+  const handle_ = { cue, avoid, dispose }
+  Object.defineProperty(handle_, 'inspect', { value: inspect })
+  return handle_
+}
+
+return Object.freeze({ createFlight })
+})()
 // ── app ──
+
 
 
 const PLUGIN_ID = 'hermes-goto'
@@ -1025,7 +2911,9 @@ function createModel(ctx) {
       if (name === 'sort' && value !== 'manual') set({ edit: false })
       setPrefs(next)
     },
-    resetView: () => setPrefs({ ...state.prefs, show: 'all', sort: 'manual', density: 'comfortable', densityChosen: false, twoColumn: true }),
+    // Reset also turns the animated companion off and restores its defaults.
+    resetView: () => setPrefs({ ...state.prefs, show: 'all', sort: 'manual', density: 'comfortable', densityChosen: false, twoColumn: true, companion: C.defaultCompanion() }),
+    setCompanion: patch => setPrefs(C.setCompanion(state.prefs, patch)),
     setEdit(edit) {
       if (edit && state.prefs.sort !== 'manual') setPrefs({ ...state.prefs, sort: 'manual' })
       set({ edit, menu: null })
@@ -1228,6 +3116,633 @@ function createModel(ctx) {
   return { ...actions, start, dispose }
 }
 
+// ── the redesign's left-menu foot: Notifications, Update, Settings ───────────
+// The foot (simplified-global-nav.tsx, `.portal-rail-foot`) holds the app's Notifications bell
+// (notification-tray.tsx: a popover trigger, `data-nav-spot=notifications`, its count in
+// `[data-slot=nav-unread-count]` only while positive), the Update row (portal-update-row.tsx,
+// `[data-slot=global-nav-update]`, only while an update waits, downloads or installs) and Settings
+// (portal-settings-menu.tsx, `[data-slot=global-nav-settings]`). Agent Deck shows the bell beside
+// Search chats and Update and Settings in Go-To. The bell and Update pass the click to the app's own
+// buttons, so the app does the work. A foot row is hidden only while its stand-in is on screen, by a
+// page style keyed on <html data-hgt-foot>: the app's nodes are never moved or edited, so its
+// re-renders keep them hidden, and dropping the attribute (stand-in gone, contract changed, plugin
+// off) puts them back. The bell is not removed but made invisible and laid over its stand-in (out to
+// the pane's edge), so the app's tray opens beside Agent Deck's bell, clear of the buttons next to it.
+// A Settings row that opens a menu of its own stays.
+
+const NAV = '[data-slot=global-nav]'
+const FOOT = `${NAV} .portal-rail-foot`
+const FOOT_BELL = '[data-nav-spot=notifications]'
+const FOOT_COUNT = '[data-slot=nav-unread-count]'
+const FOOT_UPDATE = '[data-slot=global-nav-update]'
+const FOOT_SETTINGS = '[data-slot=global-nav-settings]'
+const FOOT_TRAY = '[data-slot=notification-tray]'
+const FOOT_VARS = ['--hgt-bell-l', '--hgt-bell-t', '--hgt-bell-w', '--hgt-bell-h']
+const FOOT_CSS = `html[data-hgt-foot~=update] ${FOOT} ${FOOT_UPDATE},html[data-hgt-foot~=settings] ${FOOT} ${FOOT_SETTINGS}{display:none!important}
+html[data-hgt-foot~=bell] ${FOOT} ${FOOT_BELL}{position:fixed!important;left:var(--hgt-bell-l,0)!important;top:var(--hgt-bell-t,0)!important;width:var(--hgt-bell-w,28px)!important;height:var(--hgt-bell-h,28px)!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;transform:none!important;transition:none!important;visibility:hidden!important;pointer-events:none!important;overflow:hidden!important;opacity:0!important}`
+const NO_FOOT = Object.freeze({ bell: null, update: null, settings: null })
+
+function createFoot() {
+  const subs = new Set()
+  const claims = { bell: new Set(), goto: new Set() }
+  const seen = new WeakMap() // stand-in → on screen, as the IntersectionObserver last said
+  const later = new Set()
+  let snap = NO_FOOT
+  let tuck = { bell: false, update: false, settings: false }
+  let footEl = null
+  let footMo = null
+  let navMo = null
+  let io = null
+  let style = null
+  let shift = { left: 0, top: 0 } // the bell's containing block, when it is not the viewport
+  let placed = ''
+  let prefer = null
+  let opener = null
+  let lastPointer = 0
+  let pointerAt = null // what that press landed on
+  let disposed = false
+  const doc = () => (typeof document !== 'undefined' ? document : null)
+  const attr = (n, a) => n?.getAttribute?.(a) ?? null
+
+  function query() {
+    const foot = doc()?.querySelector?.(FOOT) ?? null
+    const q = sel => foot?.querySelector?.(sel) ?? null
+    return { foot, bell: q(FOOT_BELL), update: q(FOOT_UPDATE), settings: q(FOOT_SETTINGS) }
+  }
+  function readFoot(q) {
+    const b = q.bell
+    return {
+      bell: b ? { label: (attr(b, 'aria-label') || 'Notifications').trim(), count: C.unreadCount(b.querySelector?.(FOOT_COUNT)?.textContent), open: attr(b, 'data-state') === 'open' || attr(b, 'aria-expanded') === 'true' } : null,
+      update: q.update ? { label: (attr(q.update, 'aria-label') || 'Update available').trim(), phase: attr(q.update, 'data-phase') || 'available' } : null,
+      // aria-haspopup only: the app's tooltip gives every row a data-state, menu or not.
+      settings: q.settings ? { menu: C.opensMenu({ haspopup: attr(q.settings, 'aria-haspopup') }) } : null
+    }
+  }
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+
+  function onScreen(node) {
+    try {
+      if (!node?.isConnected || seen.get(node) === false) return false
+      if (node.closest?.('[hidden],[inert],[aria-hidden="true"]')) return false
+      if (typeof node.checkVisibility === 'function' && !node.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
+      const r = node.getBoundingClientRect()
+      return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < window.innerWidth && r.top < window.innerHeight
+    } catch {
+      return false
+    }
+  }
+  const firstShown = kind => (prefer && claims[kind].has(prefer) && onScreen(prefer) ? prefer : [...claims[kind]].find(onScreen) || null)
+
+  function watch(foot) {
+    if (foot === footEl) return
+    footEl = foot
+    footMo?.disconnect()
+    navMo?.disconnect()
+    footMo = navMo = null
+    if (!foot || typeof MutationObserver !== 'function') return
+    try {
+      footMo = new MutationObserver(sync)
+      footMo.observe(foot, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['data-state', 'aria-expanded', 'aria-label', 'aria-haspopup', 'data-phase', 'data-slot', 'data-nav-spot'] })
+      // A remounted foot is a new node: look again when the menu's children change.
+      const nav = foot.closest?.(NAV)
+      if (nav) {
+        navMo = new MutationObserver(sync)
+        navMo.observe(nav, { childList: true })
+      }
+    } catch {}
+  }
+
+  const setVar = (html, name, px) => html.style?.setProperty?.(name, `${px}px`)
+  function place(html, bell, by) {
+    const box = C.trayAnchor(by.getBoundingClientRect(), by.closest?.('.hgt-root')?.getBoundingClientRect())
+    const target = { left: box.left, top: box.top }
+    const size = { w: box.width, h: box.height }
+    let ask = { left: target.left + shift.left, top: target.top + shift.top }
+    const write = a => {
+      const key = `${a.left},${a.top},${size.w},${size.h}`
+      if (key === placed) return
+      placed = key
+      setVar(html, '--hgt-bell-l', a.left)
+      setVar(html, '--hgt-bell-t', a.top)
+      setVar(html, '--hgt-bell-w', size.w)
+      setVar(html, '--hgt-bell-h', size.h)
+    }
+    write(ask)
+    const got = bell.getBoundingClientRect()
+    if (Math.abs(got.left - target.left) > 0.5 || Math.abs(got.top - target.top) > 0.5) {
+      ask = C.anchorShift(target, ask, got)
+      shift = { left: ask.left - target.left, top: ask.top - target.top }
+      write(ask)
+    }
+  }
+  function unplace(html) {
+    if (!placed) return
+    placed = ''
+    for (const v of FOOT_VARS) html.style?.removeProperty?.(v)
+  }
+
+  function apply(t, q, by) {
+    const d = doc()
+    const html = d?.documentElement
+    if (!html) return
+    const tokens = C.footTokens(t)
+    if (tokens && !style) {
+      try {
+        style = d.createElement('style')
+        style.dataset.hgt = 'foot'
+        style.textContent = FOOT_CSS
+        d.head.appendChild(style)
+      } catch {}
+    }
+    if ((html.dataset.hgtFoot || '') !== tokens) {
+      if (tokens) html.dataset.hgtFoot = tokens
+      else delete html.dataset.hgtFoot
+    }
+    // Hidden with its tray open and its stand-in gone: it stays where it was until the tray closes.
+    if (t.bell && by && q.bell) place(html, q.bell, by)
+    else if (!t.bell) unplace(html)
+    tuck = t
+  }
+
+  // The app gives focus back to its own (now invisible) bell when the tray closes with Esc; give it to
+  // the stand-in that opened the tray instead. A click elsewhere keeps focus where the click put it; the
+  // press on the stand-in that opened the tray does not count as one (Esc right after it still hands back).
+  function handBack(hostBell) {
+    const by = opener
+    opener = null
+    if (!by) return
+    const onBy = pointerAt === by || Boolean(pointerAt && by.contains?.(pointerAt))
+    if (Date.now() - lastPointer < 400 && !onBy) return
+    let tries = 0
+    const check = () => {
+      if (disposed) return
+      const d = doc()
+      const a = d?.activeElement
+      if (a && a.isConnected && a.closest?.(FOOT_TRAY)) return ++tries < 6 && wait(check, 80)
+      const lost = !a || a === d.body || a === d.documentElement || !a.isConnected || a === hostBell
+      if (lost && by.isConnected && onScreen(by)) {
+        try {
+          by.focus({ preventScroll: true })
+        } catch {}
+      }
+    }
+    wait(check, 0)
+  }
+  function wait(fn, ms) {
+    const t = setTimeout(() => {
+      later.delete(t)
+      fn()
+    }, ms)
+    later.add(t)
+  }
+
+  function sync() {
+    if (disposed) return
+    const q = query()
+    watch(q.foot)
+    const next = readFoot(q)
+    const by = next.bell ? firstShown('bell') : null
+    const t = C.footTuck(next, { bell: Boolean(by), goto: Boolean(firstShown('goto')) }, tuck)
+    apply(t, q, by)
+    if (snap.bell?.open && !next.bell?.open) handBack(q.bell)
+    if (!same(next, snap)) {
+      snap = next
+      for (const fn of [...subs]) {
+        try {
+          fn()
+        } catch {}
+      }
+    }
+  }
+
+  const onPointer = e => {
+    lastPointer = Date.now()
+    pointerAt = e?.target ?? null
+  }
+  try {
+    doc()?.addEventListener?.('pointerdown', onPointer, true)
+  } catch {}
+  try {
+    if (typeof IntersectionObserver === 'function') {
+      io = new IntersectionObserver(entries => {
+        for (const e of entries) seen.set(e.target, e.isIntersecting)
+        sync()
+      })
+    }
+  } catch {}
+  const poll = setInterval(sync, 1000)
+
+  return {
+    subscribe(fn) {
+      subs.add(fn)
+      return () => subs.delete(fn)
+    },
+    getSnapshot: () => snap,
+    sync,
+    /** A stand-in (kind 'bell' or 'goto') is mounted: its foot rows may hide while it is on screen. */
+    claim(kind, node) {
+      if (disposed || !claims[kind] || !node) return () => {}
+      claims[kind].add(node)
+      try {
+        io?.observe(node)
+      } catch {}
+      sync()
+      return () => {
+        claims[kind].delete(node)
+        if (prefer === node) prefer = null
+        if (opener === node) opener = null
+        try {
+          io?.unobserve(node)
+        } catch {}
+        seen.delete(node)
+        sync()
+      }
+    },
+    /** Agent Deck's bell was clicked: press the app's. `wasOpen` is whether the tray was open when the
+     *  pointer went down (the app closes it on that press outside, so the click must not reopen it). */
+    openBell(node, wasOpen = false) {
+      const q = query()
+      if (!q.bell || disposed) return false
+      if (wasOpen && !readFoot(q).bell?.open) return true
+      prefer = node || null
+      sync()
+      opener = node || null
+      try {
+        q.bell.click()
+      } catch {}
+      return true
+    },
+    openUpdate() {
+      const q = query()
+      if (!q.update || disposed) return false
+      try {
+        q.update.click()
+      } catch {}
+      return true
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      pointerAt = null
+      clearInterval(poll)
+      for (const t of later) clearTimeout(t)
+      later.clear()
+      footMo?.disconnect()
+      navMo?.disconnect()
+      io?.disconnect()
+      try {
+        doc()?.removeEventListener?.('pointerdown', onPointer, true)
+      } catch {}
+      const html = doc()?.documentElement
+      if (html) {
+        delete html.dataset.hgtFoot
+        unplace(html)
+      }
+      try {
+        style?.remove()
+      } catch {}
+      style = null
+      claims.bell.clear()
+      claims.goto.clear()
+      subs.clear()
+      snap = NO_FOOT
+    }
+  }
+}
+
+// ── animated companion (default off) ─────────────────────────────────────────
+// A flyer that reacts to the focused chat: typing, send, thinking, streaming, completion, errors.
+// It exists only while the user has it on and a chat route is showing, is recreated when its options
+// change, and is disposed on disable, reset, a non-chat page and unload. It reads gateway event
+// envelopes and element boxes only (never message or draft text) and makes no requests.
+
+const COMPOSER_INPUT = '[data-slot="composer-rich-input"]'
+const THREAD = '[data-slot="thread"]'
+const STREAM_MARKER = '[data-slot="aui_message-streaming-marker"][data-message-streaming="true"]'
+const ASSISTANT_ROOT = '[data-slot="aui_assistant-message-root"]'
+const ASSISTANT_CONTENT = '[data-slot="aui_assistant-message-content"]'
+const COMPOSER_ROOT = '[data-slot="composer-root"]'
+const USER_ROOT = '[data-slot="aui_user-message-root"]'
+const SETTLE_MS = 160 // after scrolling or resizing stops, re-measure what the flyer must keep off
+
+function createCompanion(ctx, model) {
+  const host = SDK.host
+  let flight = null
+  let flightKey = ''
+  let failedKey = ''
+  let gap = C.FLIGHT_STREAM_MS.normal
+  let guard = null
+  let armed = false
+  let offs = []
+  let trail = null
+  let frame = null
+  let queue = []
+  let typingBox = null
+  let settle = null
+  let awaiting = false
+  let lastPrefs = null
+  let disposed = false
+
+  const read = atom => {
+    try {
+      return atom?.get?.()
+    } catch {
+      return undefined
+    }
+  }
+  const path = () => {
+    try {
+      return decodeURIComponent(window.location.hash.replace(/^#/, '')) || '/'
+    } catch {
+      return '/'
+    }
+  }
+  const target = () => ({
+    sessionId: read(host?.state?.focusedSessionId),
+    storedSessionId: read(host?.state?.focusedStoredSessionId),
+    connectionId: read(host?.state?.connectionId),
+    profile: read(host?.state?.profile),
+    path: path()
+  })
+  const clock = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())
+  const raf = fn => (typeof requestAnimationFrame === 'function' ? { id: requestAnimationFrame(fn), raf: true } : { id: setTimeout(fn, 16), raf: false })
+  const unraf = h => {
+    try {
+      if (h?.raf) cancelAnimationFrame(h.id)
+      else if (h) clearTimeout(h.id)
+    } catch {}
+  }
+
+  // Drop everything scheduled: trailing stream cue, the pending frame and its queued poses.
+  function cancelWork() {
+    if (trail) clearTimeout(trail)
+    trail = null
+    unraf(frame)
+    frame = null
+    if (settle) clearTimeout(settle)
+    settle = null
+    queue = []
+    typingBox = null
+  }
+  function closeFlight() {
+    cancelWork()
+    const f = flight
+    flight = null
+    flightKey = ''
+    try {
+      f?.dispose?.()
+    } catch {}
+  }
+  // Another chat, route, connection or profile (or a reconnect): work for the old one never lands.
+  function retarget(force = false) {
+    const next = force ? C.flightGuard(target(), guard) : C.retargetFlight(guard, target())
+    if (next === guard) return false
+    guard = next
+    cancelWork()
+    refreshKeepOut()
+    try {
+      flight?.cue('idle', null)
+    } catch {}
+    return true
+  }
+
+  const view = () => ({ width: window.innerWidth, height: window.innerHeight })
+  const box = node => {
+    try {
+      return node && node.isConnected !== false ? node.getBoundingClientRect() : null
+    } catch {
+      return null
+    }
+  }
+  // Read once per cue inside a frame, from scoped queries; null when the anchor is missing or ambiguous.
+  function anchor(pose) {
+    try {
+      if (pose === 'idle') return null
+      if (pose === 'typing' || pose === 'send') {
+        const nodes = typingBox?.isConnected ? [typingBox] : [...document.querySelectorAll(COMPOSER_INPUT)]
+        return C.flightPoint(nodes.map(box), pose, view())
+      }
+      // Tiles show several threads with nothing saying which chat each is: no aim then.
+      const threads = document.querySelectorAll(THREAD)
+      if (threads.length !== 1) return null
+      const markers = threads[0].querySelectorAll(STREAM_MARKER)
+      if (markers.length > 1) return null
+      let root = markers.length ? markers[0].closest(ASSISTANT_ROOT) : null
+      if (!root && (pose === 'complete' || pose === 'error')) {
+        const all = threads[0].querySelectorAll(ASSISTANT_ROOT)
+        root = all[all.length - 1] || null
+      }
+      if (!root) return null
+      const content = root.querySelector(ASSISTANT_CONTENT)
+      return C.flightPoint([box(content?.lastElementChild || content || root)], pose, view())
+    } catch {
+      return null
+    }
+  }
+
+  // What the perched or idle flyer must not cover: every composer (up to two) and, in the single thread, the
+  // newest reply's text box and the newest prompt, cut to the thread's visible area. Boxes only, never text.
+  function keepOut() {
+    const composers = []
+    const messages = []
+    let clip = null
+    try {
+      for (const node of [...document.querySelectorAll(COMPOSER_INPUT)].slice(0, 2)) composers.push(box(node.closest?.(COMPOSER_ROOT) || node))
+      const threads = document.querySelectorAll(THREAD)
+      if (threads.length === 1) {
+        const thread = threads[0]
+        clip = box(thread)
+        const replies = thread.querySelectorAll(ASSISTANT_ROOT)
+        const reply = replies[replies.length - 1]
+        if (reply) messages.push(box(reply.querySelector(ASSISTANT_CONTENT) || reply))
+        const prompts = thread.querySelectorAll(USER_ROOT)
+        if (prompts.length) messages.push(box(prompts[prompts.length - 1]))
+      }
+    } catch {}
+    return [...C.flightKeepOut(composers, view()), ...C.flightKeepOut(messages, view(), clip)]
+  }
+  function refreshKeepOut() {
+    try {
+      if (typeof flight?.avoid === 'function') flight.avoid(keepOut())
+    } catch {}
+  }
+  // Scrolling or resizing can slide the newest reply under a resting flyer: re-measure once it settles.
+  const onSettle = () => {
+    if (!armed || !flight || settle) return
+    const epoch = guard?.epoch
+    settle = setTimeout(() => {
+      settle = null
+      if (flight && guard?.epoch === epoch) refreshKeepOut()
+    }, SETTLE_MS)
+  }
+
+  // Poses are batched into one frame (at most three, no repeats) and measured there.
+  function cue(pose) {
+    if (!flight) return
+    if (queue[queue.length - 1] !== pose) queue.push(pose)
+    if (queue.length > 3) queue = queue.slice(-3)
+    if (frame) return
+    const epoch = guard?.epoch
+    frame = raf(() => {
+      frame = null
+      const poses = queue
+      queue = []
+      if (!flight || guard?.epoch !== epoch) return
+      // Measure what to keep off before a cue that places the flyer, but after a send: the shot fires
+      // in place, and the new prompt it leaves behind only shapes the patrol that follows.
+      let measured = false
+      for (const pose of poses) {
+        if (pose !== 'send' && !measured) {
+          refreshKeepOut()
+          measured = true
+        }
+        const point = anchor(pose)
+        try {
+          flight.cue(pose, point)
+        } catch {}
+      }
+      if (!measured) refreshKeepOut()
+    })
+  }
+  function apply(result) {
+    guard = result.state
+    if (result.action === 'cue') cue(result.pose)
+    else if (result.action === 'defer' && !trail) {
+      const epoch = guard.epoch
+      trail = setTimeout(() => {
+        trail = null
+        if (flight && guard?.epoch === epoch) apply(C.flightFlush(guard, clock()))
+      }, Math.ceil(result.wait ?? 0))
+    }
+  }
+
+  const onGateway = event => {
+    if (!armed || !flight) return
+    retarget()
+    apply(C.flightEvent(guard, event, clock(), gap))
+  }
+  const onInput = e => {
+    if (!armed || !flight) return
+    const node = e?.target?.closest?.(COMPOSER_INPUT)
+    if (!node) return
+    retarget()
+    if (clock() - guard.lastTypingAt < C.FLIGHT_TYPING_MS) return
+    const result = C.flightTyping(guard, { now: clock(), composers: document.querySelectorAll(COMPOSER_INPUT).length })
+    apply(result)
+    if (result.action === 'cue') typingBox = node
+  }
+  const onAwaiting = v => {
+    const before = awaiting
+    awaiting = Boolean(v)
+    if (!armed || !flight) return
+    retarget()
+    apply(C.flightSend(guard, { before, after: awaiting }))
+  }
+
+  function arm() {
+    if (armed) return
+    armed = true
+    awaiting = Boolean(read(host?.state?.awaitingResponse))
+    guard = C.flightGuard(target(), guard)
+    const add = off => typeof off === 'function' && offs.push(off)
+    if (typeof ctx.onEvent === 'function') {
+      for (const type of C.FLIGHT_EVENT_TYPES) {
+        try {
+          add(ctx.onEvent(type, onGateway))
+        } catch {}
+      }
+    }
+    const watch = (atom, fn) => {
+      try {
+        if (typeof atom?.listen === 'function') add(atom.listen(fn))
+      } catch {}
+    }
+    for (const name of ['focusedSessionId', 'focusedStoredSessionId', 'connectionId', 'profile']) watch(host?.state?.[name], () => sync())
+    watch(host?.state?.awaitingResponse, onAwaiting)
+    // A reconnect may restart event numbering: start the guard over.
+    watch(host?.state?.gateway, () => retarget(true))
+    try {
+      document.addEventListener('input', onInput, true)
+      add(() => document.removeEventListener('input', onInput, true))
+    } catch {}
+    try {
+      window.addEventListener('hashchange', sync)
+      add(() => window.removeEventListener('hashchange', sync))
+    } catch {}
+    try {
+      const scrollOpts = { capture: true, passive: true }
+      document.addEventListener('scroll', onSettle, scrollOpts)
+      add(() => document.removeEventListener('scroll', onSettle, scrollOpts))
+      window.addEventListener('resize', onSettle, { passive: true })
+      add(() => window.removeEventListener('resize', onSettle, { passive: true }))
+    } catch {}
+  }
+  function disarm() {
+    armed = false
+    closeFlight()
+    const list = offs
+    offs = []
+    for (const off of list) {
+      try {
+        off()
+      } catch {}
+    }
+    guard = null
+    awaiting = false
+    failedKey = ''
+  }
+
+  function sync() {
+    if (disposed) return
+    const opts = C.companionOptions(model.getSnapshot().prefs)
+    if (!opts) {
+      if (armed) disarm()
+      return
+    }
+    arm()
+    retarget()
+    if (!guard.target.chat) return closeFlight()
+    const key = C.companionKey(opts)
+    if (flight && key !== flightKey) closeFlight()
+    if (flight || key === failedKey) return
+    try {
+      flight = Flight.createFlight(document, opts) || null
+      if (flight && typeof flight.cue !== 'function') {
+        try {
+          flight.dispose?.()
+        } catch {}
+        flight = null
+      }
+    } catch {
+      flight = null
+    }
+    if (flight) {
+      flightKey = key
+      failedKey = ''
+      gap = C.FLIGHT_STREAM_MS[opts.activity] ?? C.FLIGHT_STREAM_MS.normal
+    } else failedKey = key
+  }
+
+  // Only a change of prefs matters here; chat, route and connection changes arrive through `arm`.
+  const offModel = model.subscribe(() => {
+    const prefs = model.getSnapshot().prefs
+    if (prefs === lastPrefs) return
+    lastPrefs = prefs
+    sync()
+  })
+  lastPrefs = model.getSnapshot().prefs
+  sync()
+
+  return {
+    dispose() {
+      if (disposed) return
+      disposed = true
+      offModel()
+      disarm()
+    }
+  }
+}
+
 // ── view helpers ─────────────────────────────────────────────────────────────
 
 const el = (type, props, ...children) => jsx(type, children.length ? { ...props, children: children.length === 1 ? children[0] : children } : props || {})
@@ -1241,6 +3756,8 @@ function Icon({ name, size = 16 }) {
     chevron: [['path', { d: 'M4.5 6.5L8 10l3.5-3.5' }]],
     back: [['path', { d: 'M10 3.5L5.5 8l4.5 4.5' }]],
     bell: [['path', { d: 'M4 11.5V7.5a4 4 0 018 0v4l1 1.5H3z' }], ['path', { d: 'M6.5 14a1.6 1.6 0 003 0' }]],
+    // A page with a clock on its corner: scheduled reports.
+    reports: [['path', { d: 'M7 14.5H3.5a1 1 0 01-1-1v-11a1 1 0 011-1h5l3 3V7' }], ['path', { d: 'M8.5 1.5v3h3M4.8 6.5h3M4.8 9h1.8' }], ['circle', { cx: 11.5, cy: 11.5, r: 3 }], ['path', { d: 'M11.5 10.1v1.5l1 .7' }]],
     pencil: [['path', { d: 'M3 13l.6-3L11 2.6l2.4 2.4L6 12.4z' }], ['path', { d: 'M9.5 4l2.5 2.5' }]],
     search: [['circle', { cx: 7, cy: 7, r: 4.5 }], ['path', { d: 'M10.5 10.5L14 14' }]],
     checks: [['path', { d: 'M1.5 8.5l3 3 6.5-7' }], ['path', { d: 'M7.5 11.5l.5.5 6.5-7.5' }]],
@@ -1361,50 +3878,115 @@ function Header({ m, s, rail = false, tools = !rail }) {
   const tucked = s.prefs.tuckTabs && !IS_NATIVE && !rail
   const pad = useTitlebarClearance(headRef, tucked)
   const gotoRef = useOutside(s.menu === 'goto', m.closeMenu)
-  const bellRef = useOutside(s.menu === 'bell', m.closeMenu)
-  const appsRef = useOutside(s.menu === 'apps', m.closeMenu)
+  const reportsRef = useOutside(s.menu === 'reports', m.closeMenu)
+  const portal = usePortal()
+  const appsRef = useOutside(s.menu === 'apps' || s.menu === 'deck', m.closeMenu)
   const unread = s.inbox.unread
+  const foot = useFoot(m)
+  const gotoClaim = useClaim(m, 'goto')
   return els('div', { ref: headRef, className: cx('hgt-top', tucked && 'is-tucked'), style: pad ? { paddingLeft: pad } : undefined }, [
     els('div', { key: 'g', className: 'hgt-rel', ref: gotoRef }, [
-      els('button', { key: 'b', type: 'button', className: 'hgt-goto', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'goto', onClick: () => m.setMenu('goto') }, [el('span', { key: 't', className: 'hgt-gotolabel' }, 'Go-To'), jsx(Icon, { key: 'c', name: 'chevron', size: 12 })]),
+      els('button', { key: 'b', ref: gotoClaim, type: 'button', className: 'hgt-goto', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'goto', 'aria-label': foot.update ? `Go-To, ${foot.update.label}` : undefined, onClick: () => m.setMenu('goto') }, [
+        el('span', { key: 't', className: 'hgt-gotolabel' }, 'Go-To'),
+        jsx(Icon, { key: 'c', name: 'chevron', size: 12 }),
+        foot.update ? el('span', { key: 'u', className: 'hgt-dot hgt-gotodot', 'aria-hidden': true }) : null
+      ]),
       s.menu === 'goto' &&
         el('div', { key: 'm', className: 'hgt-pop hgt-pop-left', role: 'menu', style: popAt(gotoRef, rail) },
-          GOTO_ITEMS.map((it, i) =>
+          gotoItems(foot).map((it, i) =>
             it.sep
               ? el('div', { key: i, className: 'hgt-sep', role: 'separator' })
-              : els('button', { key: i, type: 'button', role: 'menuitem', className: 'hgt-menuitem', onClick: () => (it.action === 'groups' ? m.groupChats() : it.pane ? m.openTab(it.pane) : m.go(it.path)) }, [
-                  el('span', { key: 'l' }, it.label),
-                  it.badge === 'inbox' && unread > 0 ? el('span', { key: 'b', className: 'hgt-count' }, String(unread)) : null
-                ])
+              : it.update
+                ? els('button', { key: 'update', type: 'button', role: 'menuitem', className: 'hgt-menuitem', 'data-hgt-update': it.phase, onClick: () => { m.closeMenu(); m.foot?.openUpdate() } }, [el('span', { key: 'l' }, it.label), el('span', { key: 'd', className: 'hgt-dot hgt-menudot', 'aria-hidden': true })])
+                : els('button', { key: i, type: 'button', role: 'menuitem', className: 'hgt-menuitem', onClick: () => (it.action === 'groups' ? m.groupChats() : it.pane ? m.openTab(it.pane) : m.go(it.path)) }, [
+                    el('span', { key: 'l' }, it.label),
+                    it.badge === 'inbox' && unread > 0 ? el('span', { key: 'b', className: 'hgt-count' }, String(unread)) : null
+                  ])
           ))
     ]),
     els('div', { key: 'apps', ref: appsRef }, [
-      els('button', { key: 'b', type: 'button', className: 'hgt-goto hgt-apps', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'apps', onClick: () => m.setMenu('apps') }, [jsx(Icon, { key: 'i', name: 'grid', size: 14 }), el('span', { key: 't' }, 'Apps')]),
-      s.menu === 'apps' && jsx(AppsMenu, { key: 'm', m, s, style: popAt(appsRef, rail) })
+      els('button', { key: 'b', type: 'button', className: 'hgt-goto hgt-apps', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'apps' || s.menu === 'deck', onClick: () => m.setMenu('apps') }, [jsx(Icon, { key: 'i', name: 'grid', size: 14 }), el('span', { key: 't' }, 'Apps')]),
+      s.menu === 'apps' && jsx(AppsMenu, { key: 'm', m, s, style: popAt(appsRef, rail) }),
+      s.menu === 'deck' && viewSettings(m, s, portal, deckPosition(appsRef), true)
     ]),
-    tools ? jsx(HeaderTools, { key: 'tools', m, s, bellRef, unread }) : null
+    tools ? jsx(HeaderTools, { key: 'tools', m, s, reportsRef, unread }) : null
   ])
 }
 
-/** Bell (scheduled reports) and New chat. */
-function HeaderTools({ m, s, bellRef, unread, inline = false }) {
+/** Go-To's items, with the app's Update row (only while it offers one) just above Settings. */
+function gotoItems(foot) {
+  if (!foot?.update) return GOTO_ITEMS
+  const at = GOTO_ITEMS.findIndex(it => it.path === '/settings')
+  return [...GOTO_ITEMS.slice(0, at), { update: true, label: foot.update.label, phase: foot.update.phase }, ...GOTO_ITEMS.slice(at)]
+}
+
+const noFoot = () => NO_FOOT
+const noSub = () => () => {}
+/** The left-menu foot as the app shows it (see createFoot); nothing outside the redesign. */
+function useFoot(m) {
+  const f = m.foot
+  return useSyncExternalStore(f ? f.subscribe : noSub, f ? f.getSnapshot : noFoot, f ? f.getSnapshot : noFoot)
+}
+/** A callback ref that tells the foot this stand-in is mounted (and when it goes). */
+function useClaim(m, kind) {
+  const release = useRef(null)
+  return useCallback(node => {
+    try {
+      release.current?.()
+    } catch {}
+    release.current = node && m.foot ? m.foot.claim(kind, node) : null
+  }, [])
+}
+
+/** The app's own Notifications bell, beside Search chats: its live count (only when positive), and a
+ *  click opens the app's tray. Shown only while the app has that bell. */
+function NotificationsButton({ m, bell }) {
+  const ref = useClaim(m, 'bell')
+  const down = useRef(false)
+  const n = bell.count
+  return els('button', {
+    ref,
+    type: 'button',
+    className: cx('hgt-icon', bell.open && 'is-open'),
+    'data-hgt-notifications': '',
+    title: bell.label,
+    'aria-label': n > 0 ? `${bell.label}, ${n} new` : bell.label,
+    'aria-haspopup': 'dialog',
+    'aria-expanded': bell.open,
+    onPointerDown: () => {
+      down.current = Boolean(m.foot?.getSnapshot().bell?.open)
+    },
+    onClick: e => {
+      const was = down.current
+      down.current = false
+      m.closeMenu()
+      m.foot?.openBell(e.currentTarget, was)
+    }
+  }, [jsx(Icon, { key: 'i', name: 'bell' }), n > 0 ? el('span', { key: 'n', className: 'hgt-badge' }, C.badgeText(n)) : null])
+}
+
+/** Notifications (the app's), Scheduled reports (Agent Deck's own) and New chat. */
+function HeaderTools({ m, s, reportsRef, unread, inline = false }) {
+  const foot = useFoot(m)
   return el(Fragment, null, [
     inline ? null : el('div', { key: 'sp', className: 'hgt-spacer' }),
-    els('div', { key: 'bell', ref: bellRef }, [
-      els('button', { key: 'b', type: 'button', className: 'hgt-icon', title: 'Scheduled reports', 'aria-label': `Scheduled reports, ${unread} unread`, 'aria-haspopup': 'dialog', 'aria-expanded': s.menu === 'bell', onClick: () => { m.setMenu('bell'); if (s.menu !== 'bell') void m.refreshInbox() } }, [
-        jsx(Icon, { key: 'i', name: 'bell' }),
-        unread > 0 ? el('span', { key: 'n', className: 'hgt-badge' }, unread > 99 ? '99+' : String(unread)) : null
+    foot.bell ? jsx(NotificationsButton, { key: 'notes', m, bell: foot.bell }) : null,
+    els('div', { key: 'reports', ref: reportsRef }, [
+      els('button', { key: 'b', type: 'button', className: cx('hgt-icon', s.menu === 'reports' && 'is-open'), 'data-hgt-reports': '', title: 'Scheduled reports', 'aria-label': `Scheduled reports, ${unread} unread`, 'aria-haspopup': 'dialog', 'aria-expanded': s.menu === 'reports', onClick: () => { m.setMenu('reports'); if (s.menu !== 'reports') void m.refreshInbox() } }, [
+        jsx(Icon, { key: 'i', name: 'reports' }),
+        unread > 0 ? el('span', { key: 'n', className: 'hgt-badge' }, C.badgeText(unread)) : null
       ]),
-      s.menu === 'bell' && jsx(BellPop, { key: 'p', m, s })
+      s.menu === 'reports' && jsx(ReportsPop, { key: 'p', m, s })
     ]),
     el('button', { key: 'new', type: 'button', className: 'hgt-icon', title: 'New chat', 'aria-label': 'New chat', onClick: () => m.newChat(s.selected) }, jsx(Icon, { name: 'pencil' }))
   ])
 }
 
-/** Bell and New chat in the chats column's search row, when the agent list lives in the left menu. */
+/** Notifications, Scheduled reports and New chat in the chats column's search row, when the agent
+ *  list lives in the left menu. */
 function ChatTools({ m, s }) {
-  const bellRef = useOutside(s.menu === 'bell', m.closeMenu)
-  return el(Fragment, null, jsx(HeaderTools, { m, s, bellRef, unread: s.inbox.unread, inline: true }))
+  const reportsRef = useOutside(s.menu === 'reports', m.closeMenu)
+  return el(Fragment, null, jsx(HeaderTools, { m, s, reportsRef, unread: s.inbox.unread, inline: true }))
 }
 
 /** Apps: the other sidebar tabs (Bots and other plugin panes), the plugin pages the user saved, and
@@ -1479,7 +4061,7 @@ function AppsMenu({ m, s, style }) {
       return '/'
     }
   })()
-  const railLabels = new Set(rail.map(r => r.label.toLowerCase()))
+  const railLabels = new Set([OWN_RAIL_LABEL.toLowerCase(), ...rail.map(r => r.label.toLowerCase())])
   const provided = providedApps().filter(p => !railLabels.has(p.label.toLowerCase()))
   const saved = s.prefs.apps.filter(a => !provided.some(p => p.path === a.path) && !railLabels.has(a.label.toLowerCase()))
   const canAdd = C.isPagePath(here) && !s.prefs.apps.some(a => a.path === here) && !provided.some(p => p.path === here)
@@ -1487,6 +4069,7 @@ function AppsMenu({ m, s, style }) {
     tabs.length ? el('div', { key: 'tc', className: 'hgt-cap hgt-pad-cap' }, 'Sidebar tabs') : null,
     ...tabs.map(t => els('button', { key: 't' + t.id, type: 'button', role: 'menuitem', className: 'hgt-menuitem', onClick: () => m.openTab(t.id) }, [jsx(AppIcon, { key: 'i', name: 'layout-sidebar-left' }), el('span', { key: 'l' }, t.label)])),
     el('div', { key: 'pc', className: 'hgt-cap hgt-pad-cap' }, 'Pages'),
+    els('button', { key: 'deck-settings', type: 'button', role: 'menuitem', className: 'hgt-menuitem', 'aria-haspopup': 'dialog', onClick: () => m.setMenu('deck') }, [jsx(AppIcon, { key: 'i', name: 'layout-sidebar-left' }), el('span', { key: 'l' }, OWN_RAIL_LABEL)]),
     ...rail.map(page =>
       els('button', { key: 'r' + page.label, type: 'button', role: 'menuitem', className: cx('hgt-menuitem', page.active && 'is-current'), 'aria-current': page.active ? 'page' : undefined, onClick: () => m.openRailPage(page.button) }, [
         page.icon ? el('span', { key: 'i', className: 'hgt-appicon', 'aria-hidden': true, dangerouslySetInnerHTML: { __html: page.icon } }) : jsx(AppIcon, { key: 'i', name: 'plug' }),
@@ -1509,9 +4092,9 @@ function AppsMenu({ m, s, style }) {
   ])
 }
 
-function BellPop({ m, s }) {
+function ReportsPop({ m, s }) {
   const items = s.inbox.items.slice(0, 8)
-  return els('div', { className: 'hgt-pop hgt-pop-right hgt-bellpop', role: 'dialog', 'aria-label': 'Scheduled reports' }, [
+  return els('div', { className: 'hgt-pop hgt-pop-right hgt-reportspop', role: 'dialog', 'aria-label': 'Scheduled reports' }, [
     els('div', { key: 'h', className: 'hgt-pophead' }, [el('b', { key: 't' }, 'Scheduled reports'), s.inbox.unread > 0 ? el('button', { key: 'r', type: 'button', className: 'hgt-link', onClick: () => m.markInboxRead() }, 'Mark all read') : null]),
     s.inbox.status === 'loading' && !items.length ? el('div', { key: 'l', className: 'hgt-muted hgt-pad' }, 'Checking…') : null,
     s.inbox.status !== 'loading' && !items.length ? el('div', { key: 'e', className: 'hgt-muted hgt-pad' }, 'No scheduled results yet.') : null,
@@ -1527,12 +4110,39 @@ function BellPop({ m, s }) {
 
 // ── search row + filter popover ──────────────────────────────────────────────
 
-const SEG = { show: [['all', 'All'], ['new', 'New'], ['working', 'Working'], ['needs', 'Needs you']], sort: [['manual', 'My order'], ['recent', 'Recent'], ['name', 'A–Z']], density: [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['detailed', 'Detailed']] }
+const SEG = {
+  show: [['all', 'All'], ['new', 'New'], ['working', 'Working'], ['needs', 'Needs you']],
+  sort: [['manual', 'My order'], ['recent', 'Recent'], ['name', 'A–Z']],
+  density: [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['detailed', 'Detailed']],
+  character: [['kestrel', 'Kestrel'], ['aurora', 'Aurora']],
+  size: [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']],
+  activity: [['subtle', 'Subtle'], ['normal', 'Normal'], ['cinematic', 'Cinematic']]
+}
 
-function Seg({ name, value, onPick }) {
-  return el('div', { className: 'hgt-seg', role: 'radiogroup' },
+function Seg({ name, value, onPick, label }) {
+  return el('div', { className: 'hgt-seg', role: 'radiogroup', 'aria-label': label },
     SEG[name].map(([v, label]) => el('button', { key: v, type: 'button', role: 'radio', 'aria-checked': value === v, className: cx(value === v && 'is-on'), onClick: () => onPick(v) }, label))
   )
+}
+
+/** The animated companion's switch and, while it is on, its options (character, size, activity, sound). */
+function CompanionSettings({ m, p }) {
+  const c = C.normalizeCompanion(p.companion)
+  const sw = (key, label, on, onClick) => els('button', { key, type: 'button', role: 'switch', 'aria-checked': on, className: 'hgt-row', onClick }, [el('span', { key: 'l' }, label), el('span', { key: 'w', className: cx('hgt-switch', on && 'is-on') })])
+  return el(Fragment, null, [
+    sw('on', 'Animated companion', c.enabled, () => m.setCompanion({ enabled: !c.enabled })),
+    c.enabled
+      ? els('div', { key: 'opts', className: 'hgt-fxopts', role: 'group', 'aria-label': 'Animated companion options' }, [
+          el('div', { key: 'c1', className: 'hgt-cap' }, 'Character'),
+          jsx(Seg, { key: 's1', name: 'character', label: 'Companion character', value: c.character, onPick: v => m.setCompanion({ character: v }) }),
+          el('div', { key: 'c2', className: 'hgt-cap' }, 'Size'),
+          jsx(Seg, { key: 's2', name: 'size', label: 'Companion size', value: c.size, onPick: v => m.setCompanion({ size: v }) }),
+          el('div', { key: 'c3', className: 'hgt-cap' }, 'Activity'),
+          jsx(Seg, { key: 's3', name: 'activity', label: 'Companion activity', value: c.activity, onPick: v => m.setCompanion({ activity: v }) }),
+          sw('snd', 'Companion sound', c.sound, () => m.setCompanion({ sound: !c.sound }))
+        ])
+      : null
+  ])
 }
 
 function SearchRow({ m, s }) {
@@ -1540,35 +4150,50 @@ function SearchRow({ m, s }) {
   const portal = usePortal()
   const p = s.prefs
   const filtered = p.show !== 'all' || p.sort !== 'manual'
-  // The left menu (redesign) and the classic list keep their own setting: the menu lists pins by default.
-  const pinsPref = s.rail ? 'pinnedChatsInRail' : 'pinnedChatsInList'
-  const pinsOn = p[pinsPref]
   return els('div', { className: 'hgt-searchrow hgt-rel', ref }, [
     els('label', { key: 's', className: 'hgt-search' }, [jsx(Icon, { key: 'i', name: 'search', size: 14 }), el('input', { key: 'q', value: s.query, placeholder: s.rail ? 'Search' : 'Search agents', 'aria-label': 'Search agents', onChange: e => m.setQuery(e.target.value) })]),
     el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: 'Mark all read', 'aria-label': 'Mark all read', onClick: () => m.markAllRead() }, jsx(Icon, { name: 'checks' })),
     els('button', { key: 'f', type: 'button', className: cx('hgt-icon', s.menu === 'filter' && 'is-open'), title: 'Filter and view', 'aria-label': 'Filter and view options', 'aria-haspopup': 'dialog', 'aria-expanded': s.menu === 'filter', onClick: () => m.setMenu('filter') }, [jsx(Icon, { key: 'i', name: 'filter' }), filtered ? el('span', { key: 'd', className: 'hgt-dot' }) : null]),
-    s.menu === 'filter' &&
-      els('div', { key: 'p', className: 'hgt-pop hgt-filterpop', role: 'dialog', 'aria-label': 'Filter and view', style: s.rail ? { ...popAt(ref, true), width: 300 } : undefined }, [
-        el('div', { key: 'c1', className: 'hgt-cap' }, 'Show'),
-        jsx(Seg, { key: 's1', name: 'show', value: p.show, onPick: v => m.setPref('show', v) }),
-        el('div', { key: 'c2', className: 'hgt-cap' }, 'Sort agents'),
-        jsx(Seg, { key: 's2', name: 'sort', value: p.sort, onPick: v => m.setPref('sort', v) }),
-        el('div', { key: 'c3', className: 'hgt-cap' }, 'Row density'),
-        jsx(Seg, { key: 's3', name: 'density', value: p.density, onPick: v => m.setDensity(v) }),
-        el('div', { key: 'x', className: 'hgt-sep' }),
-        els('button', { key: 't1', type: 'button', role: 'switch', 'aria-checked': p.twoColumn, className: 'hgt-row', onClick: () => m.setPref('twoColumn', !p.twoColumn) }, [el('span', { key: 'l' }, 'Chats in their own column'), el('span', { key: 'w', className: cx('hgt-switch', p.twoColumn && 'is-on') })]),
-        els('button', { key: 't4', type: 'button', role: 'switch', 'aria-checked': pinsOn, className: 'hgt-row', onClick: () => m.setPref(pinsPref, !pinsOn) }, [el('span', { key: 'l' }, 'Pinned chats in the agent list'), el('span', { key: 'w', className: cx('hgt-switch', pinsOn && 'is-on') })]),
-        // The redesign has no sidebar tab strip to tuck away.
-        portal ? null : els('button', { key: 't3', type: 'button', role: 'switch', 'aria-checked': p.tuckTabs, className: 'hgt-row', onClick: () => m.setPref('tuckTabs', !p.tuckTabs) }, [el('span', { key: 'l' }, 'Open sidebar tabs from Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckTabs && 'is-on') })]),
-        portal ? els('button', { key: 't6', type: 'button', role: 'switch', 'aria-checked': p.agentsInRail, className: 'hgt-row', onClick: () => m.setPref('agentsInRail', !p.agentsInRail) }, [el('span', { key: 'l' }, 'Agents in the left menu'), el('span', { key: 'w', className: cx('hgt-switch', p.agentsInRail && 'is-on') })]) : null,
-        portal ? els('button', { key: 't7', type: 'button', role: 'switch', 'aria-checked': p.navInGoTo, className: 'hgt-row', onClick: () => m.setPref('navInGoTo', !p.navInGoTo) }, [el('span', { key: 'l' }, 'Move Chats, Agents, Market, Inbox into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.navInGoTo && 'is-on') })]) : null,
-        portal ? els('button', { key: 't5', type: 'button', role: 'switch', 'aria-checked': p.appsFromRail, className: 'hgt-row', onClick: () => m.setPref('appsFromRail', !p.appsFromRail) }, [el('span', { key: 'l' }, 'Move plugin pages into Apps'), el('span', { key: 'w', className: cx('hgt-switch', p.appsFromRail && 'is-on') })]) : null,
-        els('button', { key: 't2', type: 'button', role: 'switch', 'aria-checked': p.tuckNav, className: 'hgt-row', onClick: () => m.setPref('tuckNav', !p.tuckNav) }, [el('span', { key: 'l' }, 'Move Library, Routines, Connections into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckNav && 'is-on') })]),
-        el('button', { key: 'e', type: 'button', className: 'hgt-row', onClick: () => m.setEdit(true) }, 'Reorder agents and sections…'),
-        el('div', { key: 'y', className: 'hgt-sep' }),
-        el('button', { key: 'z', type: 'button', className: 'hgt-link hgt-center', onClick: () => m.resetView() }, 'Reset view to defaults')
-      ])
+    s.menu === 'filter' && viewSettings(m, s, portal, s.rail ? { ...popAt(ref, true), width: 300 } : undefined)
   ])
+}
+
+function viewSettings(m, s, portal, style, fromApps = false) {
+  const p = s.prefs
+  // The left menu (redesign) and the classic list keep their own setting: the menu lists pins by default.
+  const pinsPref = s.rail ? 'pinnedChatsInRail' : 'pinnedChatsInList'
+  const pinsOn = p[pinsPref]
+  return els('div', { key: 'p', className: 'hgt-pop hgt-filterpop', role: 'dialog', 'aria-label': fromApps ? 'Agent Deck' : 'Filter and view', style }, [
+    fromApps && el('b', { key: 'heading', tabIndex: -1, ref: focusDeckTitle }, 'Agent Deck'),
+    el('div', { key: 'c1', className: 'hgt-cap' }, 'Show'),
+    jsx(Seg, { key: 's1', name: 'show', value: p.show, onPick: v => m.setPref('show', v) }),
+    el('div', { key: 'c2', className: 'hgt-cap' }, 'Sort agents'),
+    jsx(Seg, { key: 's2', name: 'sort', value: p.sort, onPick: v => m.setPref('sort', v) }),
+    el('div', { key: 'c3', className: 'hgt-cap' }, 'Row density'),
+    jsx(Seg, { key: 's3', name: 'density', value: p.density, onPick: v => m.setDensity(v) }),
+    el('div', { key: 'x', className: 'hgt-sep' }),
+    els('button', { key: 't1', type: 'button', role: 'switch', 'aria-checked': p.twoColumn, className: 'hgt-row', onClick: () => m.setPref('twoColumn', !p.twoColumn) }, [el('span', { key: 'l' }, 'Chats in their own column'), el('span', { key: 'w', className: cx('hgt-switch', p.twoColumn && 'is-on') })]),
+    els('button', { key: 't4', type: 'button', role: 'switch', 'aria-checked': pinsOn, className: 'hgt-row', onClick: () => m.setPref(pinsPref, !pinsOn) }, [el('span', { key: 'l' }, 'Pinned chats in the agent list'), el('span', { key: 'w', className: cx('hgt-switch', pinsOn && 'is-on') })]),
+    // The redesign has no sidebar tab strip to tuck away.
+    portal ? null : els('button', { key: 't3', type: 'button', role: 'switch', 'aria-checked': p.tuckTabs, className: 'hgt-row', onClick: () => m.setPref('tuckTabs', !p.tuckTabs) }, [el('span', { key: 'l' }, 'Open sidebar tabs from Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckTabs && 'is-on') })]),
+    portal ? els('button', { key: 't6', type: 'button', role: 'switch', 'aria-checked': p.agentsInRail, className: 'hgt-row', onClick: () => m.setPref('agentsInRail', !p.agentsInRail) }, [el('span', { key: 'l' }, 'Agents in the left menu'), el('span', { key: 'w', className: cx('hgt-switch', p.agentsInRail && 'is-on') })]) : null,
+    jsx(CompanionSettings, { key: 'fx', m, p }),
+    portal ? els('button', { key: 't7', type: 'button', role: 'switch', 'aria-checked': p.navInGoTo, className: 'hgt-row', onClick: () => m.setPref('navInGoTo', !p.navInGoTo) }, [el('span', { key: 'l' }, 'Move Chats, Agents, Market, Inbox into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.navInGoTo && 'is-on') })]) : null,
+    portal ? els('button', { key: 't5', type: 'button', role: 'switch', 'aria-checked': p.appsFromRail, className: 'hgt-row', onClick: () => m.setPref('appsFromRail', !p.appsFromRail) }, [el('span', { key: 'l' }, 'Move plugin pages into Apps'), el('span', { key: 'w', className: cx('hgt-switch', p.appsFromRail && 'is-on') })]) : null,
+    els('button', { key: 't2', type: 'button', role: 'switch', 'aria-checked': p.tuckNav, className: 'hgt-row', onClick: () => m.setPref('tuckNav', !p.tuckNav) }, [el('span', { key: 'l' }, 'Move Library, Routines, Connections into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckNav && 'is-on') })]),
+    el('button', { key: 'e', type: 'button', className: 'hgt-row', onClick: () => m.setEdit(true) }, 'Reorder agents and sections…'),
+    el('div', { key: 'y', className: 'hgt-sep' }),
+    el('button', { key: 'z', type: 'button', className: 'hgt-link hgt-center', onClick: () => m.resetView() }, 'Reset view to defaults')
+  ])
+}
+
+function focusDeckTitle(node) { node?.focus({ preventScroll: true }) }
+
+function deckPosition(ref) {
+  const pos = popAt(ref, true)
+  if (!pos) return undefined
+  const width = Math.min(300, window.innerWidth - 16)
+  return { ...pos, width, boxSizing: 'border-box', left: Math.max(8, Math.min(pos.left, window.innerWidth - width - 8)) }
 }
 
 // ── agent list ───────────────────────────────────────────────────────────────
@@ -1828,7 +4453,8 @@ function AgentColumn({ m, s, column, tools = false }) {
     column ? null : els('button', { key: 'back', type: 'button', className: 'hgt-back', 'data-hgt-back': '', onClick: () => m.back() }, [jsx(Icon, { key: 'i', name: 'back', size: 14 }), 'All agents']),
     els('div', { key: 'cs', className: cx('hgt-searchrow', tools && 'hgt-rel') }, [
       els('label', { key: 's', className: 'hgt-search' }, [jsx(Icon, { key: 'i', name: 'search', size: 14 }), el('input', { key: 'q', value: s.chatQuery, placeholder: tools ? 'Search chats' : `Search ${agent.name}’s chats`, 'aria-label': `Search ${agent.name}’s chats`, onChange: e => m.setChatQuery(e.target.value) })]),
-      el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: `Mark ${agent.name} read`, 'aria-label': `Mark ${agent.name} read`, onClick: () => m.markAgentRead(agent.key) }, jsx(Icon, { name: 'checks' })),
+      // Beside Search chats: Mark all read (this agent's chats, the list being searched).
+      el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: tools ? 'Mark all read' : `Mark ${agent.name} read`, 'aria-label': tools ? `Mark all read: ${agent.name}’s chats` : `Mark ${agent.name} read`, onClick: () => m.markAgentRead(agent.key) }, jsx(Icon, { name: 'checks' })),
       tools ? jsx(ChatTools, { key: 't', m, s }) : null
     ]),
     els('div', { key: 'card', className: cx('hgt-card', onBot && 'is-on'), role: 'button', tabIndex: 0, title: agent.description || undefined, 'aria-label': `${agent.name} main chat`, 'aria-current': onBot ? 'true' : undefined, onClick: () => m.openBot(agent.key), onKeyDown: e => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), m.openBot(agent.key)) }, [
@@ -2159,6 +4785,9 @@ const CSS = `
 .hgt-icon:hover,.hgt-icon.is-open{background:var(--ui-control-hover-background,var(--ui-row-hover-background));color:var(--ui-text-primary)}
 .hgt-badge{position:absolute;top:0;right:-2px;min-width:15px;height:15px;padding:0 4px;border-radius:8px;background:var(--ui-red,#e5484d);color:#fff;font-size:9.5px;font-weight:700;line-height:15px;text-align:center}
 .hgt-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--ui-accent)}
+.hgt-goto{position:relative}
+.hgt-gotodot{top:5px;right:5px}
+.hgt-menudot{position:static;margin-left:auto;flex:none}
 .hgt-pop{position:absolute;top:calc(100% + 6px);z-index:40;min-width:230px;padding:6px;border-radius:12px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-elevated,var(--ui-bg-card,Canvas));box-shadow:0 12px 36px rgb(0 0 0 / .28)}
 .hgt-pop-left{left:0}
 .hgt-pop-right{right:0}
@@ -2182,7 +4811,7 @@ const CSS = `
 .hgt-menuitem.is-current{background:var(--ui-row-active-background,var(--ui-selection-background))}
 .hgt-appicon svg{width:16px;height:16px}
 .hgt-menuitem[disabled]:hover{background:none}
-.hgt-bellpop{left:10px;right:10px;top:calc(100% - 4px);max-width:340px;margin-left:auto}
+.hgt-reportspop{left:10px;right:10px;top:calc(100% - 4px);max-width:340px;margin-left:auto}
 .hgt-pophead{display:flex;align-items:center;padding:4px 6px 8px}
 .hgt-note{display:block;width:100%;text-align:left;padding:7px 22px 7px 8px;border-radius:7px;position:relative}
 .hgt-note:hover{background:var(--ui-row-hover-background)}
@@ -2196,7 +4825,8 @@ const CSS = `
 .hgt-search{flex:1;min-width:0;display:flex;align-items:center;gap:7px;padding:5px 9px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary,var(--ui-stroke-secondary));color:var(--ui-text-tertiary)}
 .hgt-search:focus-within{border-color:var(--ui-accent)}
 .hgt-search input{flex:1;min-width:0;width:100%;border:0;outline:0;background:none;color:var(--ui-text-primary);font:inherit}
-.hgt-filterpop{left:10px;right:10px;top:calc(100% - 2px)}
+.hgt-filterpop{left:10px;right:10px;top:calc(100% - 2px);max-height:min(72vh,560px);overflow-y:auto;overscroll-behavior:contain}
+.hgt-fxopts{margin:0 0 4px 5px;padding:0 0 2px 8px;border-left:2px solid var(--ui-stroke-tertiary,var(--ui-stroke-secondary))}
 .hgt-cap{font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-tertiary);margin:8px 2px 5px}
 .hgt-seg{display:flex;gap:2px;padding:2px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary,var(--ui-stroke-secondary))}
 .hgt-seg button{flex:1;padding:4px 3px;border-radius:6px;font-size:11.5px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2295,7 +4925,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.9',
+  version: '0.4.0',
   defaultEnabled: true,
   register(ctx) {
     try {
@@ -2303,6 +4933,12 @@ export default {
     } catch {}
     const model = createModel(ctx)
     ctx.onDispose?.(() => model.dispose())
+    // The redesign's left-menu foot: its bell beside Search chats, Update and Settings in Go-To.
+    model.foot = createFoot()
+    ctx.onDispose?.(() => model.foot.dispose())
+    // The animated companion: off by default, see createCompanion.
+    const companion = createCompanion(ctx, model)
+    ctx.onDispose?.(() => companion.dispose())
     ctx.register({
       id: 'agents',
       area: 'panes',

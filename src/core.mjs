@@ -58,7 +58,9 @@ export function defaultPrefs(now = 0) {
     tuckTabs: true,
     seen: {},
     // Pinned chats: when each was last looked at (session id -> seconds), for bold unread pins.
-    seenChats: {}
+    seenChats: {},
+    // Animated companion (the flyer): off until the user turns it on in the view popover.
+    companion: defaultCompanion()
   }
 }
 
@@ -116,7 +118,8 @@ export function normalizePrefs(raw, now = 0) {
     tuckNav: raw.tuckNav !== false,
     tuckTabs: raw.tuckTabs !== false,
     seen,
-    seenChats: chatsSeenAt
+    seenChats: chatsSeenAt,
+    companion: normalizeCompanion(raw.companion)
   }
 }
 
@@ -613,4 +616,277 @@ export function pathLabel(path) {
 export function labelFor(path, title) {
   const t = pageLabel(title)
   return t && !/^hermes( agent)?$/i.test(t) ? t : pathLabel(path)
+}
+
+// ── animated companion (default off) ─────────────────────────────────────────
+// Preferences plus pure guards for the optional flyer. The guards see only event envelopes (type,
+// session, route, seq, turn id, status) and element boxes: never message or draft text.
+
+export const COMPANION_CHARACTERS = Object.freeze(['kestrel', 'aurora'])
+export const COMPANION_SIZES = Object.freeze(['small', 'medium', 'large'])
+export const COMPANION_ACTIVITIES = Object.freeze(['subtle', 'normal', 'cinematic'])
+export const FLIGHT_POSES = Object.freeze(['idle', 'typing', 'send', 'thinking', 'stream', 'complete', 'error'])
+// Shortest gap between two stream cues; deltas in between collapse into one trailing cue.
+export const FLIGHT_STREAM_MS = Object.freeze({ subtle: 450, normal: 240, cinematic: 140 })
+export const FLIGHT_TYPING_MS = 280
+const MAX_DONE_TURNS = 32
+
+export const defaultCompanion = () => ({ enabled: false, character: 'kestrel', size: 'medium', activity: 'normal', sound: false })
+
+export function normalizeCompanion(raw) {
+  const base = defaultCompanion()
+  if (!isRecord(raw)) return base
+  return {
+    enabled: raw.enabled === true,
+    character: pick(raw.character, COMPANION_CHARACTERS, base.character),
+    size: pick(raw.size, COMPANION_SIZES, base.size),
+    activity: pick(raw.activity, COMPANION_ACTIVITIES, base.activity),
+    sound: raw.sound === true
+  }
+}
+
+const sameCompanion = (a, b) => ['enabled', 'character', 'size', 'activity', 'sound'].every(k => a?.[k] === b?.[k])
+
+/** Change companion settings (invalid values are ignored); the same prefs object when nothing changes. */
+export function setCompanion(prefs, patch) {
+  const cur = normalizeCompanion(prefs?.companion)
+  const p = isRecord(patch) ? patch : {}
+  const next = {
+    enabled: typeof p.enabled === 'boolean' ? p.enabled : cur.enabled,
+    character: pick(p.character, COMPANION_CHARACTERS, cur.character),
+    size: pick(p.size, COMPANION_SIZES, cur.size),
+    activity: pick(p.activity, COMPANION_ACTIVITIES, cur.activity),
+    sound: typeof p.sound === 'boolean' ? p.sound : cur.sound
+  }
+  return sameCompanion(next, prefs?.companion) ? prefs : { ...prefs, companion: next }
+}
+
+/** The createFlight options for these prefs, or null while the companion is off. */
+export function companionOptions(prefs) {
+  const c = normalizeCompanion(prefs?.companion)
+  return c.enabled ? { character: c.character, size: c.size, activity: c.activity, sound: c.sound } : null
+}
+
+/** Equal keys mean an existing flight can stay; a different key means dispose and recreate. */
+export const companionKey = opts => (opts ? [opts.character, opts.size, opts.activity, opts.sound ? 1 : 0].join('/') : '')
+
+/** Which chat the flyer may react to: the focused chat of this window, on a chat route only. */
+export function flightTarget(raw) {
+  const path = str(raw?.path) || '/'
+  return {
+    sessionId: str(raw?.sessionId),
+    storedSessionId: str(raw?.storedSessionId),
+    connectionId: str(raw?.connectionId),
+    profile: str(raw?.profile),
+    path,
+    chat: !isPagePath(path)
+  }
+}
+
+const sameTarget = (a, b) => Boolean(a && b) && ['sessionId', 'storedSessionId', 'connectionId', 'profile', 'path'].every(k => a[k] === b[k])
+
+/** A fresh guard. `epoch` grows on every retarget so work scheduled for an older target is dropped. */
+export function flightGuard(target, prev = null) {
+  return {
+    target: flightTarget(target),
+    epoch: (finite(prev?.epoch) ?? 0) + 1,
+    phase: 'idle',
+    turn: '',
+    doneTurns: [],
+    lastSeq: null,
+    lastStreamAt: -Infinity,
+    lastTypingAt: -Infinity,
+    pendingStream: false
+  }
+}
+
+/** Same guard while the target is unchanged; otherwise a new one (new epoch, no turn, no seq). */
+export function retargetFlight(state, target) {
+  const t = flightTarget(target)
+  return state && sameTarget(state.target, t) ? state : flightGuard(t, state)
+}
+
+const FLIGHT_EVENT_POSES = Object.freeze({
+  'message.start': 'thinking',
+  'reasoning.delta': 'thinking',
+  'thinking.delta': 'thinking',
+  'tool.start': 'thinking',
+  'message.delta': 'stream',
+  'message.complete': 'complete',
+  error: 'error'
+})
+export const FLIGHT_EVENT_TYPES = Object.freeze(Object.keys(FLIGHT_EVENT_POSES))
+
+const turnOf = p => (typeof p?.turn_id === 'string' ? p.turn_id.trim() : Number.isFinite(p?.turn_id) ? String(p.turn_id) : '')
+const retire = (list, turn) => (turn && !list.includes(turn) ? [...list, turn].slice(-MAX_DONE_TURNS) : list)
+
+/** One gateway event → { state, action: 'cue' | 'defer' | 'drop', pose?, wait?, reason? }.
+ *  Always keep the returned state. Rejects replays, events without a session, other sessions,
+ *  other connections or profiles, non-chat routes, duplicate or older seq, and turns already done. */
+export function flightEvent(state, event, now = 0, streamMs = FLIGHT_STREAM_MS.normal) {
+  const drop = (reason, s = state) => ({ state: s, action: 'drop', reason })
+  if (!state?.target) return drop('inactive')
+  if (!isRecord(event) || typeof event.type !== 'string') return drop('malformed')
+  if (!Object.hasOwn(FLIGHT_EVENT_POSES, event.type)) return drop('ignored')
+  if (event.replayed) return drop('replayed')
+  const sid = str(event.session_id)
+  if (!sid) return drop('no-session')
+  const t = state.target
+  if (!t.chat || !t.sessionId) return drop('no-target')
+  if (sid !== t.sessionId) return drop('wrong-session')
+  if (t.connectionId && str(event.connectionId) && str(event.connectionId) !== t.connectionId) return drop('wrong-route')
+  if (t.profile && str(event.profile) && str(event.profile) !== t.profile) return drop('wrong-route')
+  const payload = isRecord(event.payload) ? event.payload : {}
+  const turn = turnOf(payload)
+  if (turn && state.doneTurns.includes(turn)) return drop('stale-turn')
+  const seq = finite(event.seq)
+  const start = event.type === 'message.start'
+  if (seq != null && state.lastSeq != null && seq <= state.lastSeq) {
+    // Only a new turn's start may arrive with a lower seq (the socket reconnected and restarted it).
+    if (!(start && turn && turn !== state.turn)) return drop('replayed')
+  }
+  const next = { ...state, lastSeq: seq ?? state.lastSeq }
+  if (turn && turn !== state.turn) {
+    next.doneTurns = retire(state.doneTurns, state.turn)
+    next.turn = turn
+  }
+  const cue = (pose, patch = {}) => ({ state: { ...next, phase: pose, ...patch }, action: 'cue', pose })
+  if (event.type === 'message.complete' || event.type === 'error') {
+    const status = str(payload.status)
+    const pose = event.type === 'error' || status === 'error' ? 'error' : status === 'interrupted' ? 'idle' : 'complete'
+    return cue(pose, { turn: '', doneTurns: retire(next.doneTurns, next.turn), pendingStream: false })
+  }
+  if (FLIGHT_EVENT_POSES[event.type] === 'stream') {
+    const since = now - state.lastStreamAt
+    if (state.phase === 'stream' && since < streamMs) return { state: { ...next, pendingStream: true }, action: 'defer', pose: 'stream', wait: Math.max(0, streamMs - since) }
+    return cue('stream', { lastStreamAt: now, pendingStream: false })
+  }
+  // thinking: once per phase; reasoning during a stream stays a stream (a tool call does not).
+  if (state.phase === 'thinking' && !start) return drop('coalesced', next)
+  if (state.phase === 'stream' && !start && event.type !== 'tool.start') return drop('coalesced', next)
+  return cue('thinking', { pendingStream: false })
+}
+
+/** The trailing cue after deltas were coalesced; nothing when the stream ended in between. */
+export function flightFlush(state, now = 0) {
+  if (!state?.pendingStream || state.phase !== 'stream') return { state, action: 'drop', reason: 'idle' }
+  return { state: { ...state, pendingStream: false, lastStreamAt: now }, action: 'cue', pose: 'stream' }
+}
+
+const hasChat = t => Boolean(t?.chat && (t.sessionId || t.storedSessionId))
+
+/** Typing in a composer (timing only). Exactly one composer on screen, else the target is ambiguous. */
+export function flightTyping(state, { now = 0, composers = 0, typingMs = FLIGHT_TYPING_MS } = {}) {
+  const drop = reason => ({ state, action: 'drop', reason })
+  if (!state?.target) return drop('inactive')
+  if (!hasChat(state.target)) return drop('no-target')
+  if (composers !== 1) return drop(composers > 1 ? 'ambiguous' : 'no-anchor')
+  if (state.phase === 'thinking' || state.phase === 'stream') return drop('busy')
+  if (now - state.lastTypingAt < typingMs) return drop('coalesced')
+  return { state: { ...state, phase: 'typing', lastTypingAt: now }, action: 'cue', pose: 'typing' }
+}
+
+/** The focused chat started waiting for a reply (host awaitingResponse went false → true). */
+export function flightSend(state, { before = false, after = true } = {}) {
+  if (!state?.target) return { state, action: 'drop', reason: 'inactive' }
+  if (before || !after) return { state, action: 'drop', reason: 'ignored' }
+  if (!hasChat(state.target)) return { state, action: 'drop', reason: 'no-target' }
+  return { state: { ...state, phase: 'send', pendingStream: false }, action: 'cue', pose: 'send' }
+}
+
+/** Where to aim: exactly one visible box, else null (missing or ambiguous). Viewport CSS pixels. */
+export function flightPoint(rects, pose, view) {
+  const w = finite(view?.width)
+  const h = finite(view?.height)
+  if (!w || !h || w <= 0 || h <= 0 || pose === 'idle') return null
+  const boxes = (Array.isArray(rects) ? rects : []).filter(
+    r => r && ['left', 'top', 'width', 'height'].every(k => Number.isFinite(r[k])) && r.width > 0 && r.height > 0 && r.left + r.width > 0 && r.top + r.height > 0 && r.left < w && r.top < h
+  )
+  if (boxes.length !== 1) return null
+  const r = boxes[0]
+  const composer = pose === 'typing' || pose === 'send'
+  const x = composer ? r.left + r.width * 0.8 : r.left + Math.min(r.width * 0.6, 360)
+  const y = composer ? r.top : r.top + r.height - 4
+  const clamp = (v, max) => Math.round(Math.max(0, Math.min(max, v)))
+  return { x: clamp(x, w), y: clamp(y, h) }
+}
+
+/** Boxes the resting flyer must keep off (e.g. the composer and the newest messages), in viewport CSS px:
+ *  finite, non-empty boxes cut to the viewport and, when given, to `clip` (the thread's visible area); at most 6. */
+export function flightKeepOut(rects, view, clip = null) {
+  const w = finite(view?.width)
+  const h = finite(view?.height)
+  if (!w || !h || w <= 0 || h <= 0) return []
+  const edges = r => {
+    if (!r || typeof r !== 'object') return null
+    const left = finite(r.left)
+    const top = finite(r.top)
+    const right = finite(r.right) ?? (left != null && finite(r.width) != null ? left + r.width : null)
+    const bottom = finite(r.bottom) ?? (top != null && finite(r.height) != null ? top + r.height : null)
+    return left == null || top == null || right == null || bottom == null ? null : { left, top, right, bottom }
+  }
+  const c = clip ? edges(clip) : null
+  const bound = { left: Math.max(0, c?.left ?? 0), top: Math.max(0, c?.top ?? 0), right: Math.min(w, c?.right ?? w), bottom: Math.min(h, c?.bottom ?? h) }
+  const out = []
+  for (const r of Array.isArray(rects) ? rects : []) {
+    const e = edges(r)
+    if (!e) continue
+    const box = { left: Math.max(e.left, bound.left), top: Math.max(e.top, bound.top), right: Math.min(e.right, bound.right), bottom: Math.min(e.bottom, bound.bottom) }
+    if (box.right - box.left < 1 || box.bottom - box.top < 1) continue
+    out.push({ left: Math.round(box.left), top: Math.round(box.top), right: Math.round(box.right), bottom: Math.round(box.bottom) })
+    if (out.length >= 6) break
+  }
+  return out
+}
+
+// ── the redesign's left-menu foot (Notifications, Update, Settings) ─────────
+// Agent Deck shows these where its own controls are (the Notifications bell beside Search chats,
+// Update and Settings in Go-To) and hides the menu's rows only while those stand-ins are on screen.
+
+/** The number in a host count badge ("3", " 12 ", "99+"); 0 for anything else. */
+export function unreadCount(text) {
+  const m = /^\s*(\d{1,6})\+?\s*$/.exec(typeof text === 'string' ? text : text == null ? '' : String(text))
+  return m ? Number(m[1]) : 0
+}
+
+/** A badge's text: nothing at 0, the number up to 99, then "99+". */
+export const badgeText = n => (Number.isFinite(n) && n > 0 ? (n > 99 ? '99+' : String(Math.floor(n))) : '')
+
+/** True for a row that opens a menu or popover of its own (aria-haspopup), so hiding it could lose
+ *  actions only it has. Plain rows navigate or open one window. `data-state` says nothing: the app wraps
+ *  every foot row in a tooltip, whose trigger always carries one ("closed", "delayed-open"…). */
+export function opensMenu(attrs) {
+  if (!attrs || typeof attrs !== 'object') return false
+  const pop = attrs.haspopup
+  return pop != null && pop !== '' && pop !== 'false'
+}
+
+/** Which foot rows to hide. `foot` says which rows the menu has ({ bell, update, settings: { menu } }),
+ *  `shown` which stand-ins are on screen ({ bell, goto }). The bell stays hidden while its tray is open
+ *  (the tray hangs off it), so a stand-in leaving mid-way does not make it jump. */
+export function footTuck(foot, shown, was = null) {
+  const bell = Boolean(foot?.bell) && (Boolean(shown?.bell) || (Boolean(foot.bell.open) && Boolean(was?.bell)))
+  const update = Boolean(foot?.update) && Boolean(shown?.goto)
+  const settings = Boolean(foot?.settings) && !foot.settings.menu && Boolean(shown?.goto)
+  return { bell, update, settings }
+}
+
+/** The tokens for `html[data-hgt-foot]`, in a fixed order; '' when nothing is hidden. */
+export const footTokens = tuck => ['bell', 'update', 'settings'].filter(k => tuck?.[k]).join(' ')
+
+/** Moves a fixed-position box onto `target` when its containing block is not the viewport: the next
+ *  offset given where the box was asked to go (`asked`) and where it landed (`got`). */
+export function anchorShift(target, asked, got) {
+  const f = v => (Number.isFinite(v) ? v : 0)
+  return { left: Math.round(f(target?.left) + f(asked?.left) - f(got?.left)), top: Math.round(f(target?.top) + f(asked?.top) - f(got?.top)) }
+}
+
+/** The box the app's (invisible) bell is laid over: Agent Deck's bell, stretched to the right edge of
+ *  its pane, so the app's tray (which opens to the right of its bell) opens beside the pane instead of
+ *  over the buttons next to the bell. Whole CSS px. */
+export function trayAnchor(bell, pane) {
+  const f = v => (Number.isFinite(v) ? v : 0)
+  const left = f(bell?.left)
+  const right = Math.max(left + f(bell?.width), f(pane?.right))
+  return { left: Math.round(left), top: Math.round(f(bell?.top)), width: Math.round(right - left), height: Math.round(f(bell?.height)) }
 }

@@ -5,6 +5,7 @@ import * as SDK from '@hermes/plugin-sdk'
 import { jsx, jsxs, Fragment } from 'react/jsx-runtime'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import * as C from './core.mjs'
+import * as Flight from './flight.mjs'
 
 const PLUGIN_ID = 'hermes-goto'
 const PANE_ID = `${PLUGIN_ID}:agents`
@@ -403,7 +404,9 @@ function createModel(ctx) {
       if (name === 'sort' && value !== 'manual') set({ edit: false })
       setPrefs(next)
     },
-    resetView: () => setPrefs({ ...state.prefs, show: 'all', sort: 'manual', density: 'comfortable', densityChosen: false, twoColumn: true }),
+    // Reset also turns the animated companion off and restores its defaults.
+    resetView: () => setPrefs({ ...state.prefs, show: 'all', sort: 'manual', density: 'comfortable', densityChosen: false, twoColumn: true, companion: C.defaultCompanion() }),
+    setCompanion: patch => setPrefs(C.setCompanion(state.prefs, patch)),
     setEdit(edit) {
       if (edit && state.prefs.sort !== 'manual') setPrefs({ ...state.prefs, sort: 'manual' })
       set({ edit, menu: null })
@@ -606,6 +609,633 @@ function createModel(ctx) {
   return { ...actions, start, dispose }
 }
 
+// ── the redesign's left-menu foot: Notifications, Update, Settings ───────────
+// The foot (simplified-global-nav.tsx, `.portal-rail-foot`) holds the app's Notifications bell
+// (notification-tray.tsx: a popover trigger, `data-nav-spot=notifications`, its count in
+// `[data-slot=nav-unread-count]` only while positive), the Update row (portal-update-row.tsx,
+// `[data-slot=global-nav-update]`, only while an update waits, downloads or installs) and Settings
+// (portal-settings-menu.tsx, `[data-slot=global-nav-settings]`). Agent Deck shows the bell beside
+// Search chats and Update and Settings in Go-To. The bell and Update pass the click to the app's own
+// buttons, so the app does the work. A foot row is hidden only while its stand-in is on screen, by a
+// page style keyed on <html data-hgt-foot>: the app's nodes are never moved or edited, so its
+// re-renders keep them hidden, and dropping the attribute (stand-in gone, contract changed, plugin
+// off) puts them back. The bell is not removed but made invisible and laid over its stand-in (out to
+// the pane's edge), so the app's tray opens beside Agent Deck's bell, clear of the buttons next to it.
+// A Settings row that opens a menu of its own stays.
+
+const NAV = '[data-slot=global-nav]'
+const FOOT = `${NAV} .portal-rail-foot`
+const FOOT_BELL = '[data-nav-spot=notifications]'
+const FOOT_COUNT = '[data-slot=nav-unread-count]'
+const FOOT_UPDATE = '[data-slot=global-nav-update]'
+const FOOT_SETTINGS = '[data-slot=global-nav-settings]'
+const FOOT_TRAY = '[data-slot=notification-tray]'
+const FOOT_VARS = ['--hgt-bell-l', '--hgt-bell-t', '--hgt-bell-w', '--hgt-bell-h']
+const FOOT_CSS = `html[data-hgt-foot~=update] ${FOOT} ${FOOT_UPDATE},html[data-hgt-foot~=settings] ${FOOT} ${FOOT_SETTINGS}{display:none!important}
+html[data-hgt-foot~=bell] ${FOOT} ${FOOT_BELL}{position:fixed!important;left:var(--hgt-bell-l,0)!important;top:var(--hgt-bell-t,0)!important;width:var(--hgt-bell-w,28px)!important;height:var(--hgt-bell-h,28px)!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;transform:none!important;transition:none!important;visibility:hidden!important;pointer-events:none!important;overflow:hidden!important;opacity:0!important}`
+const NO_FOOT = Object.freeze({ bell: null, update: null, settings: null })
+
+function createFoot() {
+  const subs = new Set()
+  const claims = { bell: new Set(), goto: new Set() }
+  const seen = new WeakMap() // stand-in → on screen, as the IntersectionObserver last said
+  const later = new Set()
+  let snap = NO_FOOT
+  let tuck = { bell: false, update: false, settings: false }
+  let footEl = null
+  let footMo = null
+  let navMo = null
+  let io = null
+  let style = null
+  let shift = { left: 0, top: 0 } // the bell's containing block, when it is not the viewport
+  let placed = ''
+  let prefer = null
+  let opener = null
+  let lastPointer = 0
+  let pointerAt = null // what that press landed on
+  let disposed = false
+  const doc = () => (typeof document !== 'undefined' ? document : null)
+  const attr = (n, a) => n?.getAttribute?.(a) ?? null
+
+  function query() {
+    const foot = doc()?.querySelector?.(FOOT) ?? null
+    const q = sel => foot?.querySelector?.(sel) ?? null
+    return { foot, bell: q(FOOT_BELL), update: q(FOOT_UPDATE), settings: q(FOOT_SETTINGS) }
+  }
+  function readFoot(q) {
+    const b = q.bell
+    return {
+      bell: b ? { label: (attr(b, 'aria-label') || 'Notifications').trim(), count: C.unreadCount(b.querySelector?.(FOOT_COUNT)?.textContent), open: attr(b, 'data-state') === 'open' || attr(b, 'aria-expanded') === 'true' } : null,
+      update: q.update ? { label: (attr(q.update, 'aria-label') || 'Update available').trim(), phase: attr(q.update, 'data-phase') || 'available' } : null,
+      // aria-haspopup only: the app's tooltip gives every row a data-state, menu or not.
+      settings: q.settings ? { menu: C.opensMenu({ haspopup: attr(q.settings, 'aria-haspopup') }) } : null
+    }
+  }
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+
+  function onScreen(node) {
+    try {
+      if (!node?.isConnected || seen.get(node) === false) return false
+      if (node.closest?.('[hidden],[inert],[aria-hidden="true"]')) return false
+      if (typeof node.checkVisibility === 'function' && !node.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false
+      const r = node.getBoundingClientRect()
+      return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < window.innerWidth && r.top < window.innerHeight
+    } catch {
+      return false
+    }
+  }
+  const firstShown = kind => (prefer && claims[kind].has(prefer) && onScreen(prefer) ? prefer : [...claims[kind]].find(onScreen) || null)
+
+  function watch(foot) {
+    if (foot === footEl) return
+    footEl = foot
+    footMo?.disconnect()
+    navMo?.disconnect()
+    footMo = navMo = null
+    if (!foot || typeof MutationObserver !== 'function') return
+    try {
+      footMo = new MutationObserver(sync)
+      footMo.observe(foot, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['data-state', 'aria-expanded', 'aria-label', 'aria-haspopup', 'data-phase', 'data-slot', 'data-nav-spot'] })
+      // A remounted foot is a new node: look again when the menu's children change.
+      const nav = foot.closest?.(NAV)
+      if (nav) {
+        navMo = new MutationObserver(sync)
+        navMo.observe(nav, { childList: true })
+      }
+    } catch {}
+  }
+
+  const setVar = (html, name, px) => html.style?.setProperty?.(name, `${px}px`)
+  function place(html, bell, by) {
+    const box = C.trayAnchor(by.getBoundingClientRect(), by.closest?.('.hgt-root')?.getBoundingClientRect())
+    const target = { left: box.left, top: box.top }
+    const size = { w: box.width, h: box.height }
+    let ask = { left: target.left + shift.left, top: target.top + shift.top }
+    const write = a => {
+      const key = `${a.left},${a.top},${size.w},${size.h}`
+      if (key === placed) return
+      placed = key
+      setVar(html, '--hgt-bell-l', a.left)
+      setVar(html, '--hgt-bell-t', a.top)
+      setVar(html, '--hgt-bell-w', size.w)
+      setVar(html, '--hgt-bell-h', size.h)
+    }
+    write(ask)
+    const got = bell.getBoundingClientRect()
+    if (Math.abs(got.left - target.left) > 0.5 || Math.abs(got.top - target.top) > 0.5) {
+      ask = C.anchorShift(target, ask, got)
+      shift = { left: ask.left - target.left, top: ask.top - target.top }
+      write(ask)
+    }
+  }
+  function unplace(html) {
+    if (!placed) return
+    placed = ''
+    for (const v of FOOT_VARS) html.style?.removeProperty?.(v)
+  }
+
+  function apply(t, q, by) {
+    const d = doc()
+    const html = d?.documentElement
+    if (!html) return
+    const tokens = C.footTokens(t)
+    if (tokens && !style) {
+      try {
+        style = d.createElement('style')
+        style.dataset.hgt = 'foot'
+        style.textContent = FOOT_CSS
+        d.head.appendChild(style)
+      } catch {}
+    }
+    if ((html.dataset.hgtFoot || '') !== tokens) {
+      if (tokens) html.dataset.hgtFoot = tokens
+      else delete html.dataset.hgtFoot
+    }
+    // Hidden with its tray open and its stand-in gone: it stays where it was until the tray closes.
+    if (t.bell && by && q.bell) place(html, q.bell, by)
+    else if (!t.bell) unplace(html)
+    tuck = t
+  }
+
+  // The app gives focus back to its own (now invisible) bell when the tray closes with Esc; give it to
+  // the stand-in that opened the tray instead. A click elsewhere keeps focus where the click put it; the
+  // press on the stand-in that opened the tray does not count as one (Esc right after it still hands back).
+  function handBack(hostBell) {
+    const by = opener
+    opener = null
+    if (!by) return
+    const onBy = pointerAt === by || Boolean(pointerAt && by.contains?.(pointerAt))
+    if (Date.now() - lastPointer < 400 && !onBy) return
+    let tries = 0
+    const check = () => {
+      if (disposed) return
+      const d = doc()
+      const a = d?.activeElement
+      if (a && a.isConnected && a.closest?.(FOOT_TRAY)) return ++tries < 6 && wait(check, 80)
+      const lost = !a || a === d.body || a === d.documentElement || !a.isConnected || a === hostBell
+      if (lost && by.isConnected && onScreen(by)) {
+        try {
+          by.focus({ preventScroll: true })
+        } catch {}
+      }
+    }
+    wait(check, 0)
+  }
+  function wait(fn, ms) {
+    const t = setTimeout(() => {
+      later.delete(t)
+      fn()
+    }, ms)
+    later.add(t)
+  }
+
+  function sync() {
+    if (disposed) return
+    const q = query()
+    watch(q.foot)
+    const next = readFoot(q)
+    const by = next.bell ? firstShown('bell') : null
+    const t = C.footTuck(next, { bell: Boolean(by), goto: Boolean(firstShown('goto')) }, tuck)
+    apply(t, q, by)
+    if (snap.bell?.open && !next.bell?.open) handBack(q.bell)
+    if (!same(next, snap)) {
+      snap = next
+      for (const fn of [...subs]) {
+        try {
+          fn()
+        } catch {}
+      }
+    }
+  }
+
+  const onPointer = e => {
+    lastPointer = Date.now()
+    pointerAt = e?.target ?? null
+  }
+  try {
+    doc()?.addEventListener?.('pointerdown', onPointer, true)
+  } catch {}
+  try {
+    if (typeof IntersectionObserver === 'function') {
+      io = new IntersectionObserver(entries => {
+        for (const e of entries) seen.set(e.target, e.isIntersecting)
+        sync()
+      })
+    }
+  } catch {}
+  const poll = setInterval(sync, 1000)
+
+  return {
+    subscribe(fn) {
+      subs.add(fn)
+      return () => subs.delete(fn)
+    },
+    getSnapshot: () => snap,
+    sync,
+    /** A stand-in (kind 'bell' or 'goto') is mounted: its foot rows may hide while it is on screen. */
+    claim(kind, node) {
+      if (disposed || !claims[kind] || !node) return () => {}
+      claims[kind].add(node)
+      try {
+        io?.observe(node)
+      } catch {}
+      sync()
+      return () => {
+        claims[kind].delete(node)
+        if (prefer === node) prefer = null
+        if (opener === node) opener = null
+        try {
+          io?.unobserve(node)
+        } catch {}
+        seen.delete(node)
+        sync()
+      }
+    },
+    /** Agent Deck's bell was clicked: press the app's. `wasOpen` is whether the tray was open when the
+     *  pointer went down (the app closes it on that press outside, so the click must not reopen it). */
+    openBell(node, wasOpen = false) {
+      const q = query()
+      if (!q.bell || disposed) return false
+      if (wasOpen && !readFoot(q).bell?.open) return true
+      prefer = node || null
+      sync()
+      opener = node || null
+      try {
+        q.bell.click()
+      } catch {}
+      return true
+    },
+    openUpdate() {
+      const q = query()
+      if (!q.update || disposed) return false
+      try {
+        q.update.click()
+      } catch {}
+      return true
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      pointerAt = null
+      clearInterval(poll)
+      for (const t of later) clearTimeout(t)
+      later.clear()
+      footMo?.disconnect()
+      navMo?.disconnect()
+      io?.disconnect()
+      try {
+        doc()?.removeEventListener?.('pointerdown', onPointer, true)
+      } catch {}
+      const html = doc()?.documentElement
+      if (html) {
+        delete html.dataset.hgtFoot
+        unplace(html)
+      }
+      try {
+        style?.remove()
+      } catch {}
+      style = null
+      claims.bell.clear()
+      claims.goto.clear()
+      subs.clear()
+      snap = NO_FOOT
+    }
+  }
+}
+
+// ── animated companion (default off) ─────────────────────────────────────────
+// A flyer that reacts to the focused chat: typing, send, thinking, streaming, completion, errors.
+// It exists only while the user has it on and a chat route is showing, is recreated when its options
+// change, and is disposed on disable, reset, a non-chat page and unload. It reads gateway event
+// envelopes and element boxes only (never message or draft text) and makes no requests.
+
+const COMPOSER_INPUT = '[data-slot="composer-rich-input"]'
+const THREAD = '[data-slot="thread"]'
+const STREAM_MARKER = '[data-slot="aui_message-streaming-marker"][data-message-streaming="true"]'
+const ASSISTANT_ROOT = '[data-slot="aui_assistant-message-root"]'
+const ASSISTANT_CONTENT = '[data-slot="aui_assistant-message-content"]'
+const COMPOSER_ROOT = '[data-slot="composer-root"]'
+const USER_ROOT = '[data-slot="aui_user-message-root"]'
+const SETTLE_MS = 160 // after scrolling or resizing stops, re-measure what the flyer must keep off
+
+function createCompanion(ctx, model) {
+  const host = SDK.host
+  let flight = null
+  let flightKey = ''
+  let failedKey = ''
+  let gap = C.FLIGHT_STREAM_MS.normal
+  let guard = null
+  let armed = false
+  let offs = []
+  let trail = null
+  let frame = null
+  let queue = []
+  let typingBox = null
+  let settle = null
+  let awaiting = false
+  let lastPrefs = null
+  let disposed = false
+
+  const read = atom => {
+    try {
+      return atom?.get?.()
+    } catch {
+      return undefined
+    }
+  }
+  const path = () => {
+    try {
+      return decodeURIComponent(window.location.hash.replace(/^#/, '')) || '/'
+    } catch {
+      return '/'
+    }
+  }
+  const target = () => ({
+    sessionId: read(host?.state?.focusedSessionId),
+    storedSessionId: read(host?.state?.focusedStoredSessionId),
+    connectionId: read(host?.state?.connectionId),
+    profile: read(host?.state?.profile),
+    path: path()
+  })
+  const clock = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())
+  const raf = fn => (typeof requestAnimationFrame === 'function' ? { id: requestAnimationFrame(fn), raf: true } : { id: setTimeout(fn, 16), raf: false })
+  const unraf = h => {
+    try {
+      if (h?.raf) cancelAnimationFrame(h.id)
+      else if (h) clearTimeout(h.id)
+    } catch {}
+  }
+
+  // Drop everything scheduled: trailing stream cue, the pending frame and its queued poses.
+  function cancelWork() {
+    if (trail) clearTimeout(trail)
+    trail = null
+    unraf(frame)
+    frame = null
+    if (settle) clearTimeout(settle)
+    settle = null
+    queue = []
+    typingBox = null
+  }
+  function closeFlight() {
+    cancelWork()
+    const f = flight
+    flight = null
+    flightKey = ''
+    try {
+      f?.dispose?.()
+    } catch {}
+  }
+  // Another chat, route, connection or profile (or a reconnect): work for the old one never lands.
+  function retarget(force = false) {
+    const next = force ? C.flightGuard(target(), guard) : C.retargetFlight(guard, target())
+    if (next === guard) return false
+    guard = next
+    cancelWork()
+    refreshKeepOut()
+    try {
+      flight?.cue('idle', null)
+    } catch {}
+    return true
+  }
+
+  const view = () => ({ width: window.innerWidth, height: window.innerHeight })
+  const box = node => {
+    try {
+      return node && node.isConnected !== false ? node.getBoundingClientRect() : null
+    } catch {
+      return null
+    }
+  }
+  // Read once per cue inside a frame, from scoped queries; null when the anchor is missing or ambiguous.
+  function anchor(pose) {
+    try {
+      if (pose === 'idle') return null
+      if (pose === 'typing' || pose === 'send') {
+        const nodes = typingBox?.isConnected ? [typingBox] : [...document.querySelectorAll(COMPOSER_INPUT)]
+        return C.flightPoint(nodes.map(box), pose, view())
+      }
+      // Tiles show several threads with nothing saying which chat each is: no aim then.
+      const threads = document.querySelectorAll(THREAD)
+      if (threads.length !== 1) return null
+      const markers = threads[0].querySelectorAll(STREAM_MARKER)
+      if (markers.length > 1) return null
+      let root = markers.length ? markers[0].closest(ASSISTANT_ROOT) : null
+      if (!root && (pose === 'complete' || pose === 'error')) {
+        const all = threads[0].querySelectorAll(ASSISTANT_ROOT)
+        root = all[all.length - 1] || null
+      }
+      if (!root) return null
+      const content = root.querySelector(ASSISTANT_CONTENT)
+      return C.flightPoint([box(content?.lastElementChild || content || root)], pose, view())
+    } catch {
+      return null
+    }
+  }
+
+  // What the perched or idle flyer must not cover: every composer (up to two) and, in the single thread, the
+  // newest reply's text box and the newest prompt, cut to the thread's visible area. Boxes only, never text.
+  function keepOut() {
+    const composers = []
+    const messages = []
+    let clip = null
+    try {
+      for (const node of [...document.querySelectorAll(COMPOSER_INPUT)].slice(0, 2)) composers.push(box(node.closest?.(COMPOSER_ROOT) || node))
+      const threads = document.querySelectorAll(THREAD)
+      if (threads.length === 1) {
+        const thread = threads[0]
+        clip = box(thread)
+        const replies = thread.querySelectorAll(ASSISTANT_ROOT)
+        const reply = replies[replies.length - 1]
+        if (reply) messages.push(box(reply.querySelector(ASSISTANT_CONTENT) || reply))
+        const prompts = thread.querySelectorAll(USER_ROOT)
+        if (prompts.length) messages.push(box(prompts[prompts.length - 1]))
+      }
+    } catch {}
+    return [...C.flightKeepOut(composers, view()), ...C.flightKeepOut(messages, view(), clip)]
+  }
+  function refreshKeepOut() {
+    try {
+      if (typeof flight?.avoid === 'function') flight.avoid(keepOut())
+    } catch {}
+  }
+  // Scrolling or resizing can slide the newest reply under a resting flyer: re-measure once it settles.
+  const onSettle = () => {
+    if (!armed || !flight || settle) return
+    const epoch = guard?.epoch
+    settle = setTimeout(() => {
+      settle = null
+      if (flight && guard?.epoch === epoch) refreshKeepOut()
+    }, SETTLE_MS)
+  }
+
+  // Poses are batched into one frame (at most three, no repeats) and measured there.
+  function cue(pose) {
+    if (!flight) return
+    if (queue[queue.length - 1] !== pose) queue.push(pose)
+    if (queue.length > 3) queue = queue.slice(-3)
+    if (frame) return
+    const epoch = guard?.epoch
+    frame = raf(() => {
+      frame = null
+      const poses = queue
+      queue = []
+      if (!flight || guard?.epoch !== epoch) return
+      // Measure what to keep off before a cue that places the flyer, but after a send: the shot fires
+      // in place, and the new prompt it leaves behind only shapes the patrol that follows.
+      let measured = false
+      for (const pose of poses) {
+        if (pose !== 'send' && !measured) {
+          refreshKeepOut()
+          measured = true
+        }
+        const point = anchor(pose)
+        try {
+          flight.cue(pose, point)
+        } catch {}
+      }
+      if (!measured) refreshKeepOut()
+    })
+  }
+  function apply(result) {
+    guard = result.state
+    if (result.action === 'cue') cue(result.pose)
+    else if (result.action === 'defer' && !trail) {
+      const epoch = guard.epoch
+      trail = setTimeout(() => {
+        trail = null
+        if (flight && guard?.epoch === epoch) apply(C.flightFlush(guard, clock()))
+      }, Math.ceil(result.wait ?? 0))
+    }
+  }
+
+  const onGateway = event => {
+    if (!armed || !flight) return
+    retarget()
+    apply(C.flightEvent(guard, event, clock(), gap))
+  }
+  const onInput = e => {
+    if (!armed || !flight) return
+    const node = e?.target?.closest?.(COMPOSER_INPUT)
+    if (!node) return
+    retarget()
+    if (clock() - guard.lastTypingAt < C.FLIGHT_TYPING_MS) return
+    const result = C.flightTyping(guard, { now: clock(), composers: document.querySelectorAll(COMPOSER_INPUT).length })
+    apply(result)
+    if (result.action === 'cue') typingBox = node
+  }
+  const onAwaiting = v => {
+    const before = awaiting
+    awaiting = Boolean(v)
+    if (!armed || !flight) return
+    retarget()
+    apply(C.flightSend(guard, { before, after: awaiting }))
+  }
+
+  function arm() {
+    if (armed) return
+    armed = true
+    awaiting = Boolean(read(host?.state?.awaitingResponse))
+    guard = C.flightGuard(target(), guard)
+    const add = off => typeof off === 'function' && offs.push(off)
+    if (typeof ctx.onEvent === 'function') {
+      for (const type of C.FLIGHT_EVENT_TYPES) {
+        try {
+          add(ctx.onEvent(type, onGateway))
+        } catch {}
+      }
+    }
+    const watch = (atom, fn) => {
+      try {
+        if (typeof atom?.listen === 'function') add(atom.listen(fn))
+      } catch {}
+    }
+    for (const name of ['focusedSessionId', 'focusedStoredSessionId', 'connectionId', 'profile']) watch(host?.state?.[name], () => sync())
+    watch(host?.state?.awaitingResponse, onAwaiting)
+    // A reconnect may restart event numbering: start the guard over.
+    watch(host?.state?.gateway, () => retarget(true))
+    try {
+      document.addEventListener('input', onInput, true)
+      add(() => document.removeEventListener('input', onInput, true))
+    } catch {}
+    try {
+      window.addEventListener('hashchange', sync)
+      add(() => window.removeEventListener('hashchange', sync))
+    } catch {}
+    try {
+      const scrollOpts = { capture: true, passive: true }
+      document.addEventListener('scroll', onSettle, scrollOpts)
+      add(() => document.removeEventListener('scroll', onSettle, scrollOpts))
+      window.addEventListener('resize', onSettle, { passive: true })
+      add(() => window.removeEventListener('resize', onSettle, { passive: true }))
+    } catch {}
+  }
+  function disarm() {
+    armed = false
+    closeFlight()
+    const list = offs
+    offs = []
+    for (const off of list) {
+      try {
+        off()
+      } catch {}
+    }
+    guard = null
+    awaiting = false
+    failedKey = ''
+  }
+
+  function sync() {
+    if (disposed) return
+    const opts = C.companionOptions(model.getSnapshot().prefs)
+    if (!opts) {
+      if (armed) disarm()
+      return
+    }
+    arm()
+    retarget()
+    if (!guard.target.chat) return closeFlight()
+    const key = C.companionKey(opts)
+    if (flight && key !== flightKey) closeFlight()
+    if (flight || key === failedKey) return
+    try {
+      flight = Flight.createFlight(document, opts) || null
+      if (flight && typeof flight.cue !== 'function') {
+        try {
+          flight.dispose?.()
+        } catch {}
+        flight = null
+      }
+    } catch {
+      flight = null
+    }
+    if (flight) {
+      flightKey = key
+      failedKey = ''
+      gap = C.FLIGHT_STREAM_MS[opts.activity] ?? C.FLIGHT_STREAM_MS.normal
+    } else failedKey = key
+  }
+
+  // Only a change of prefs matters here; chat, route and connection changes arrive through `arm`.
+  const offModel = model.subscribe(() => {
+    const prefs = model.getSnapshot().prefs
+    if (prefs === lastPrefs) return
+    lastPrefs = prefs
+    sync()
+  })
+  lastPrefs = model.getSnapshot().prefs
+  sync()
+
+  return {
+    dispose() {
+      if (disposed) return
+      disposed = true
+      offModel()
+      disarm()
+    }
+  }
+}
+
 // ── view helpers ─────────────────────────────────────────────────────────────
 
 const el = (type, props, ...children) => jsx(type, children.length ? { ...props, children: children.length === 1 ? children[0] : children } : props || {})
@@ -619,6 +1249,8 @@ function Icon({ name, size = 16 }) {
     chevron: [['path', { d: 'M4.5 6.5L8 10l3.5-3.5' }]],
     back: [['path', { d: 'M10 3.5L5.5 8l4.5 4.5' }]],
     bell: [['path', { d: 'M4 11.5V7.5a4 4 0 018 0v4l1 1.5H3z' }], ['path', { d: 'M6.5 14a1.6 1.6 0 003 0' }]],
+    // A page with a clock on its corner: scheduled reports.
+    reports: [['path', { d: 'M7 14.5H3.5a1 1 0 01-1-1v-11a1 1 0 011-1h5l3 3V7' }], ['path', { d: 'M8.5 1.5v3h3M4.8 6.5h3M4.8 9h1.8' }], ['circle', { cx: 11.5, cy: 11.5, r: 3 }], ['path', { d: 'M11.5 10.1v1.5l1 .7' }]],
     pencil: [['path', { d: 'M3 13l.6-3L11 2.6l2.4 2.4L6 12.4z' }], ['path', { d: 'M9.5 4l2.5 2.5' }]],
     search: [['circle', { cx: 7, cy: 7, r: 4.5 }], ['path', { d: 'M10.5 10.5L14 14' }]],
     checks: [['path', { d: 'M1.5 8.5l3 3 6.5-7' }], ['path', { d: 'M7.5 11.5l.5.5 6.5-7.5' }]],
@@ -739,50 +1371,115 @@ function Header({ m, s, rail = false, tools = !rail }) {
   const tucked = s.prefs.tuckTabs && !IS_NATIVE && !rail
   const pad = useTitlebarClearance(headRef, tucked)
   const gotoRef = useOutside(s.menu === 'goto', m.closeMenu)
-  const bellRef = useOutside(s.menu === 'bell', m.closeMenu)
-  const appsRef = useOutside(s.menu === 'apps', m.closeMenu)
+  const reportsRef = useOutside(s.menu === 'reports', m.closeMenu)
+  const portal = usePortal()
+  const appsRef = useOutside(s.menu === 'apps' || s.menu === 'deck', m.closeMenu)
   const unread = s.inbox.unread
+  const foot = useFoot(m)
+  const gotoClaim = useClaim(m, 'goto')
   return els('div', { ref: headRef, className: cx('hgt-top', tucked && 'is-tucked'), style: pad ? { paddingLeft: pad } : undefined }, [
     els('div', { key: 'g', className: 'hgt-rel', ref: gotoRef }, [
-      els('button', { key: 'b', type: 'button', className: 'hgt-goto', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'goto', onClick: () => m.setMenu('goto') }, [el('span', { key: 't', className: 'hgt-gotolabel' }, 'Go-To'), jsx(Icon, { key: 'c', name: 'chevron', size: 12 })]),
+      els('button', { key: 'b', ref: gotoClaim, type: 'button', className: 'hgt-goto', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'goto', 'aria-label': foot.update ? `Go-To, ${foot.update.label}` : undefined, onClick: () => m.setMenu('goto') }, [
+        el('span', { key: 't', className: 'hgt-gotolabel' }, 'Go-To'),
+        jsx(Icon, { key: 'c', name: 'chevron', size: 12 }),
+        foot.update ? el('span', { key: 'u', className: 'hgt-dot hgt-gotodot', 'aria-hidden': true }) : null
+      ]),
       s.menu === 'goto' &&
         el('div', { key: 'm', className: 'hgt-pop hgt-pop-left', role: 'menu', style: popAt(gotoRef, rail) },
-          GOTO_ITEMS.map((it, i) =>
+          gotoItems(foot).map((it, i) =>
             it.sep
               ? el('div', { key: i, className: 'hgt-sep', role: 'separator' })
-              : els('button', { key: i, type: 'button', role: 'menuitem', className: 'hgt-menuitem', onClick: () => (it.action === 'groups' ? m.groupChats() : it.pane ? m.openTab(it.pane) : m.go(it.path)) }, [
-                  el('span', { key: 'l' }, it.label),
-                  it.badge === 'inbox' && unread > 0 ? el('span', { key: 'b', className: 'hgt-count' }, String(unread)) : null
-                ])
+              : it.update
+                ? els('button', { key: 'update', type: 'button', role: 'menuitem', className: 'hgt-menuitem', 'data-hgt-update': it.phase, onClick: () => { m.closeMenu(); m.foot?.openUpdate() } }, [el('span', { key: 'l' }, it.label), el('span', { key: 'd', className: 'hgt-dot hgt-menudot', 'aria-hidden': true })])
+                : els('button', { key: i, type: 'button', role: 'menuitem', className: 'hgt-menuitem', onClick: () => (it.action === 'groups' ? m.groupChats() : it.pane ? m.openTab(it.pane) : m.go(it.path)) }, [
+                    el('span', { key: 'l' }, it.label),
+                    it.badge === 'inbox' && unread > 0 ? el('span', { key: 'b', className: 'hgt-count' }, String(unread)) : null
+                  ])
           ))
     ]),
     els('div', { key: 'apps', ref: appsRef }, [
-      els('button', { key: 'b', type: 'button', className: 'hgt-goto hgt-apps', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'apps', onClick: () => m.setMenu('apps') }, [jsx(Icon, { key: 'i', name: 'grid', size: 14 }), el('span', { key: 't' }, 'Apps')]),
-      s.menu === 'apps' && jsx(AppsMenu, { key: 'm', m, s, style: popAt(appsRef, rail) })
+      els('button', { key: 'b', type: 'button', className: 'hgt-goto hgt-apps', 'aria-haspopup': 'menu', 'aria-expanded': s.menu === 'apps' || s.menu === 'deck', onClick: () => m.setMenu('apps') }, [jsx(Icon, { key: 'i', name: 'grid', size: 14 }), el('span', { key: 't' }, 'Apps')]),
+      s.menu === 'apps' && jsx(AppsMenu, { key: 'm', m, s, style: popAt(appsRef, rail) }),
+      s.menu === 'deck' && viewSettings(m, s, portal, deckPosition(appsRef), true)
     ]),
-    tools ? jsx(HeaderTools, { key: 'tools', m, s, bellRef, unread }) : null
+    tools ? jsx(HeaderTools, { key: 'tools', m, s, reportsRef, unread }) : null
   ])
 }
 
-/** Bell (scheduled reports) and New chat. */
-function HeaderTools({ m, s, bellRef, unread, inline = false }) {
+/** Go-To's items, with the app's Update row (only while it offers one) just above Settings. */
+function gotoItems(foot) {
+  if (!foot?.update) return GOTO_ITEMS
+  const at = GOTO_ITEMS.findIndex(it => it.path === '/settings')
+  return [...GOTO_ITEMS.slice(0, at), { update: true, label: foot.update.label, phase: foot.update.phase }, ...GOTO_ITEMS.slice(at)]
+}
+
+const noFoot = () => NO_FOOT
+const noSub = () => () => {}
+/** The left-menu foot as the app shows it (see createFoot); nothing outside the redesign. */
+function useFoot(m) {
+  const f = m.foot
+  return useSyncExternalStore(f ? f.subscribe : noSub, f ? f.getSnapshot : noFoot, f ? f.getSnapshot : noFoot)
+}
+/** A callback ref that tells the foot this stand-in is mounted (and when it goes). */
+function useClaim(m, kind) {
+  const release = useRef(null)
+  return useCallback(node => {
+    try {
+      release.current?.()
+    } catch {}
+    release.current = node && m.foot ? m.foot.claim(kind, node) : null
+  }, [])
+}
+
+/** The app's own Notifications bell, beside Search chats: its live count (only when positive), and a
+ *  click opens the app's tray. Shown only while the app has that bell. */
+function NotificationsButton({ m, bell }) {
+  const ref = useClaim(m, 'bell')
+  const down = useRef(false)
+  const n = bell.count
+  return els('button', {
+    ref,
+    type: 'button',
+    className: cx('hgt-icon', bell.open && 'is-open'),
+    'data-hgt-notifications': '',
+    title: bell.label,
+    'aria-label': n > 0 ? `${bell.label}, ${n} new` : bell.label,
+    'aria-haspopup': 'dialog',
+    'aria-expanded': bell.open,
+    onPointerDown: () => {
+      down.current = Boolean(m.foot?.getSnapshot().bell?.open)
+    },
+    onClick: e => {
+      const was = down.current
+      down.current = false
+      m.closeMenu()
+      m.foot?.openBell(e.currentTarget, was)
+    }
+  }, [jsx(Icon, { key: 'i', name: 'bell' }), n > 0 ? el('span', { key: 'n', className: 'hgt-badge' }, C.badgeText(n)) : null])
+}
+
+/** Notifications (the app's), Scheduled reports (Agent Deck's own) and New chat. */
+function HeaderTools({ m, s, reportsRef, unread, inline = false }) {
+  const foot = useFoot(m)
   return el(Fragment, null, [
     inline ? null : el('div', { key: 'sp', className: 'hgt-spacer' }),
-    els('div', { key: 'bell', ref: bellRef }, [
-      els('button', { key: 'b', type: 'button', className: 'hgt-icon', title: 'Scheduled reports', 'aria-label': `Scheduled reports, ${unread} unread`, 'aria-haspopup': 'dialog', 'aria-expanded': s.menu === 'bell', onClick: () => { m.setMenu('bell'); if (s.menu !== 'bell') void m.refreshInbox() } }, [
-        jsx(Icon, { key: 'i', name: 'bell' }),
-        unread > 0 ? el('span', { key: 'n', className: 'hgt-badge' }, unread > 99 ? '99+' : String(unread)) : null
+    foot.bell ? jsx(NotificationsButton, { key: 'notes', m, bell: foot.bell }) : null,
+    els('div', { key: 'reports', ref: reportsRef }, [
+      els('button', { key: 'b', type: 'button', className: cx('hgt-icon', s.menu === 'reports' && 'is-open'), 'data-hgt-reports': '', title: 'Scheduled reports', 'aria-label': `Scheduled reports, ${unread} unread`, 'aria-haspopup': 'dialog', 'aria-expanded': s.menu === 'reports', onClick: () => { m.setMenu('reports'); if (s.menu !== 'reports') void m.refreshInbox() } }, [
+        jsx(Icon, { key: 'i', name: 'reports' }),
+        unread > 0 ? el('span', { key: 'n', className: 'hgt-badge' }, C.badgeText(unread)) : null
       ]),
-      s.menu === 'bell' && jsx(BellPop, { key: 'p', m, s })
+      s.menu === 'reports' && jsx(ReportsPop, { key: 'p', m, s })
     ]),
     el('button', { key: 'new', type: 'button', className: 'hgt-icon', title: 'New chat', 'aria-label': 'New chat', onClick: () => m.newChat(s.selected) }, jsx(Icon, { name: 'pencil' }))
   ])
 }
 
-/** Bell and New chat in the chats column's search row, when the agent list lives in the left menu. */
+/** Notifications, Scheduled reports and New chat in the chats column's search row, when the agent
+ *  list lives in the left menu. */
 function ChatTools({ m, s }) {
-  const bellRef = useOutside(s.menu === 'bell', m.closeMenu)
-  return el(Fragment, null, jsx(HeaderTools, { m, s, bellRef, unread: s.inbox.unread, inline: true }))
+  const reportsRef = useOutside(s.menu === 'reports', m.closeMenu)
+  return el(Fragment, null, jsx(HeaderTools, { m, s, reportsRef, unread: s.inbox.unread, inline: true }))
 }
 
 /** Apps: the other sidebar tabs (Bots and other plugin panes), the plugin pages the user saved, and
@@ -857,7 +1554,7 @@ function AppsMenu({ m, s, style }) {
       return '/'
     }
   })()
-  const railLabels = new Set(rail.map(r => r.label.toLowerCase()))
+  const railLabels = new Set([OWN_RAIL_LABEL.toLowerCase(), ...rail.map(r => r.label.toLowerCase())])
   const provided = providedApps().filter(p => !railLabels.has(p.label.toLowerCase()))
   const saved = s.prefs.apps.filter(a => !provided.some(p => p.path === a.path) && !railLabels.has(a.label.toLowerCase()))
   const canAdd = C.isPagePath(here) && !s.prefs.apps.some(a => a.path === here) && !provided.some(p => p.path === here)
@@ -865,6 +1562,7 @@ function AppsMenu({ m, s, style }) {
     tabs.length ? el('div', { key: 'tc', className: 'hgt-cap hgt-pad-cap' }, 'Sidebar tabs') : null,
     ...tabs.map(t => els('button', { key: 't' + t.id, type: 'button', role: 'menuitem', className: 'hgt-menuitem', onClick: () => m.openTab(t.id) }, [jsx(AppIcon, { key: 'i', name: 'layout-sidebar-left' }), el('span', { key: 'l' }, t.label)])),
     el('div', { key: 'pc', className: 'hgt-cap hgt-pad-cap' }, 'Pages'),
+    els('button', { key: 'deck-settings', type: 'button', role: 'menuitem', className: 'hgt-menuitem', 'aria-haspopup': 'dialog', onClick: () => m.setMenu('deck') }, [jsx(AppIcon, { key: 'i', name: 'layout-sidebar-left' }), el('span', { key: 'l' }, OWN_RAIL_LABEL)]),
     ...rail.map(page =>
       els('button', { key: 'r' + page.label, type: 'button', role: 'menuitem', className: cx('hgt-menuitem', page.active && 'is-current'), 'aria-current': page.active ? 'page' : undefined, onClick: () => m.openRailPage(page.button) }, [
         page.icon ? el('span', { key: 'i', className: 'hgt-appicon', 'aria-hidden': true, dangerouslySetInnerHTML: { __html: page.icon } }) : jsx(AppIcon, { key: 'i', name: 'plug' }),
@@ -887,9 +1585,9 @@ function AppsMenu({ m, s, style }) {
   ])
 }
 
-function BellPop({ m, s }) {
+function ReportsPop({ m, s }) {
   const items = s.inbox.items.slice(0, 8)
-  return els('div', { className: 'hgt-pop hgt-pop-right hgt-bellpop', role: 'dialog', 'aria-label': 'Scheduled reports' }, [
+  return els('div', { className: 'hgt-pop hgt-pop-right hgt-reportspop', role: 'dialog', 'aria-label': 'Scheduled reports' }, [
     els('div', { key: 'h', className: 'hgt-pophead' }, [el('b', { key: 't' }, 'Scheduled reports'), s.inbox.unread > 0 ? el('button', { key: 'r', type: 'button', className: 'hgt-link', onClick: () => m.markInboxRead() }, 'Mark all read') : null]),
     s.inbox.status === 'loading' && !items.length ? el('div', { key: 'l', className: 'hgt-muted hgt-pad' }, 'Checking…') : null,
     s.inbox.status !== 'loading' && !items.length ? el('div', { key: 'e', className: 'hgt-muted hgt-pad' }, 'No scheduled results yet.') : null,
@@ -905,12 +1603,39 @@ function BellPop({ m, s }) {
 
 // ── search row + filter popover ──────────────────────────────────────────────
 
-const SEG = { show: [['all', 'All'], ['new', 'New'], ['working', 'Working'], ['needs', 'Needs you']], sort: [['manual', 'My order'], ['recent', 'Recent'], ['name', 'A–Z']], density: [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['detailed', 'Detailed']] }
+const SEG = {
+  show: [['all', 'All'], ['new', 'New'], ['working', 'Working'], ['needs', 'Needs you']],
+  sort: [['manual', 'My order'], ['recent', 'Recent'], ['name', 'A–Z']],
+  density: [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['detailed', 'Detailed']],
+  character: [['kestrel', 'Kestrel'], ['aurora', 'Aurora']],
+  size: [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']],
+  activity: [['subtle', 'Subtle'], ['normal', 'Normal'], ['cinematic', 'Cinematic']]
+}
 
-function Seg({ name, value, onPick }) {
-  return el('div', { className: 'hgt-seg', role: 'radiogroup' },
+function Seg({ name, value, onPick, label }) {
+  return el('div', { className: 'hgt-seg', role: 'radiogroup', 'aria-label': label },
     SEG[name].map(([v, label]) => el('button', { key: v, type: 'button', role: 'radio', 'aria-checked': value === v, className: cx(value === v && 'is-on'), onClick: () => onPick(v) }, label))
   )
+}
+
+/** The animated companion's switch and, while it is on, its options (character, size, activity, sound). */
+function CompanionSettings({ m, p }) {
+  const c = C.normalizeCompanion(p.companion)
+  const sw = (key, label, on, onClick) => els('button', { key, type: 'button', role: 'switch', 'aria-checked': on, className: 'hgt-row', onClick }, [el('span', { key: 'l' }, label), el('span', { key: 'w', className: cx('hgt-switch', on && 'is-on') })])
+  return el(Fragment, null, [
+    sw('on', 'Animated companion', c.enabled, () => m.setCompanion({ enabled: !c.enabled })),
+    c.enabled
+      ? els('div', { key: 'opts', className: 'hgt-fxopts', role: 'group', 'aria-label': 'Animated companion options' }, [
+          el('div', { key: 'c1', className: 'hgt-cap' }, 'Character'),
+          jsx(Seg, { key: 's1', name: 'character', label: 'Companion character', value: c.character, onPick: v => m.setCompanion({ character: v }) }),
+          el('div', { key: 'c2', className: 'hgt-cap' }, 'Size'),
+          jsx(Seg, { key: 's2', name: 'size', label: 'Companion size', value: c.size, onPick: v => m.setCompanion({ size: v }) }),
+          el('div', { key: 'c3', className: 'hgt-cap' }, 'Activity'),
+          jsx(Seg, { key: 's3', name: 'activity', label: 'Companion activity', value: c.activity, onPick: v => m.setCompanion({ activity: v }) }),
+          sw('snd', 'Companion sound', c.sound, () => m.setCompanion({ sound: !c.sound }))
+        ])
+      : null
+  ])
 }
 
 function SearchRow({ m, s }) {
@@ -918,35 +1643,50 @@ function SearchRow({ m, s }) {
   const portal = usePortal()
   const p = s.prefs
   const filtered = p.show !== 'all' || p.sort !== 'manual'
-  // The left menu (redesign) and the classic list keep their own setting: the menu lists pins by default.
-  const pinsPref = s.rail ? 'pinnedChatsInRail' : 'pinnedChatsInList'
-  const pinsOn = p[pinsPref]
   return els('div', { className: 'hgt-searchrow hgt-rel', ref }, [
     els('label', { key: 's', className: 'hgt-search' }, [jsx(Icon, { key: 'i', name: 'search', size: 14 }), el('input', { key: 'q', value: s.query, placeholder: s.rail ? 'Search' : 'Search agents', 'aria-label': 'Search agents', onChange: e => m.setQuery(e.target.value) })]),
     el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: 'Mark all read', 'aria-label': 'Mark all read', onClick: () => m.markAllRead() }, jsx(Icon, { name: 'checks' })),
     els('button', { key: 'f', type: 'button', className: cx('hgt-icon', s.menu === 'filter' && 'is-open'), title: 'Filter and view', 'aria-label': 'Filter and view options', 'aria-haspopup': 'dialog', 'aria-expanded': s.menu === 'filter', onClick: () => m.setMenu('filter') }, [jsx(Icon, { key: 'i', name: 'filter' }), filtered ? el('span', { key: 'd', className: 'hgt-dot' }) : null]),
-    s.menu === 'filter' &&
-      els('div', { key: 'p', className: 'hgt-pop hgt-filterpop', role: 'dialog', 'aria-label': 'Filter and view', style: s.rail ? { ...popAt(ref, true), width: 300 } : undefined }, [
-        el('div', { key: 'c1', className: 'hgt-cap' }, 'Show'),
-        jsx(Seg, { key: 's1', name: 'show', value: p.show, onPick: v => m.setPref('show', v) }),
-        el('div', { key: 'c2', className: 'hgt-cap' }, 'Sort agents'),
-        jsx(Seg, { key: 's2', name: 'sort', value: p.sort, onPick: v => m.setPref('sort', v) }),
-        el('div', { key: 'c3', className: 'hgt-cap' }, 'Row density'),
-        jsx(Seg, { key: 's3', name: 'density', value: p.density, onPick: v => m.setDensity(v) }),
-        el('div', { key: 'x', className: 'hgt-sep' }),
-        els('button', { key: 't1', type: 'button', role: 'switch', 'aria-checked': p.twoColumn, className: 'hgt-row', onClick: () => m.setPref('twoColumn', !p.twoColumn) }, [el('span', { key: 'l' }, 'Chats in their own column'), el('span', { key: 'w', className: cx('hgt-switch', p.twoColumn && 'is-on') })]),
-        els('button', { key: 't4', type: 'button', role: 'switch', 'aria-checked': pinsOn, className: 'hgt-row', onClick: () => m.setPref(pinsPref, !pinsOn) }, [el('span', { key: 'l' }, 'Pinned chats in the agent list'), el('span', { key: 'w', className: cx('hgt-switch', pinsOn && 'is-on') })]),
-        // The redesign has no sidebar tab strip to tuck away.
-        portal ? null : els('button', { key: 't3', type: 'button', role: 'switch', 'aria-checked': p.tuckTabs, className: 'hgt-row', onClick: () => m.setPref('tuckTabs', !p.tuckTabs) }, [el('span', { key: 'l' }, 'Open sidebar tabs from Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckTabs && 'is-on') })]),
-        portal ? els('button', { key: 't6', type: 'button', role: 'switch', 'aria-checked': p.agentsInRail, className: 'hgt-row', onClick: () => m.setPref('agentsInRail', !p.agentsInRail) }, [el('span', { key: 'l' }, 'Agents in the left menu'), el('span', { key: 'w', className: cx('hgt-switch', p.agentsInRail && 'is-on') })]) : null,
-        portal ? els('button', { key: 't7', type: 'button', role: 'switch', 'aria-checked': p.navInGoTo, className: 'hgt-row', onClick: () => m.setPref('navInGoTo', !p.navInGoTo) }, [el('span', { key: 'l' }, 'Move Chats, Agents, Market, Inbox into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.navInGoTo && 'is-on') })]) : null,
-        portal ? els('button', { key: 't5', type: 'button', role: 'switch', 'aria-checked': p.appsFromRail, className: 'hgt-row', onClick: () => m.setPref('appsFromRail', !p.appsFromRail) }, [el('span', { key: 'l' }, 'Move plugin pages into Apps'), el('span', { key: 'w', className: cx('hgt-switch', p.appsFromRail && 'is-on') })]) : null,
-        els('button', { key: 't2', type: 'button', role: 'switch', 'aria-checked': p.tuckNav, className: 'hgt-row', onClick: () => m.setPref('tuckNav', !p.tuckNav) }, [el('span', { key: 'l' }, 'Move Library, Routines, Connections into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckNav && 'is-on') })]),
-        el('button', { key: 'e', type: 'button', className: 'hgt-row', onClick: () => m.setEdit(true) }, 'Reorder agents and sections…'),
-        el('div', { key: 'y', className: 'hgt-sep' }),
-        el('button', { key: 'z', type: 'button', className: 'hgt-link hgt-center', onClick: () => m.resetView() }, 'Reset view to defaults')
-      ])
+    s.menu === 'filter' && viewSettings(m, s, portal, s.rail ? { ...popAt(ref, true), width: 300 } : undefined)
   ])
+}
+
+function viewSettings(m, s, portal, style, fromApps = false) {
+  const p = s.prefs
+  // The left menu (redesign) and the classic list keep their own setting: the menu lists pins by default.
+  const pinsPref = s.rail ? 'pinnedChatsInRail' : 'pinnedChatsInList'
+  const pinsOn = p[pinsPref]
+  return els('div', { key: 'p', className: 'hgt-pop hgt-filterpop', role: 'dialog', 'aria-label': fromApps ? 'Agent Deck' : 'Filter and view', style }, [
+    fromApps && el('b', { key: 'heading', tabIndex: -1, ref: focusDeckTitle }, 'Agent Deck'),
+    el('div', { key: 'c1', className: 'hgt-cap' }, 'Show'),
+    jsx(Seg, { key: 's1', name: 'show', value: p.show, onPick: v => m.setPref('show', v) }),
+    el('div', { key: 'c2', className: 'hgt-cap' }, 'Sort agents'),
+    jsx(Seg, { key: 's2', name: 'sort', value: p.sort, onPick: v => m.setPref('sort', v) }),
+    el('div', { key: 'c3', className: 'hgt-cap' }, 'Row density'),
+    jsx(Seg, { key: 's3', name: 'density', value: p.density, onPick: v => m.setDensity(v) }),
+    el('div', { key: 'x', className: 'hgt-sep' }),
+    els('button', { key: 't1', type: 'button', role: 'switch', 'aria-checked': p.twoColumn, className: 'hgt-row', onClick: () => m.setPref('twoColumn', !p.twoColumn) }, [el('span', { key: 'l' }, 'Chats in their own column'), el('span', { key: 'w', className: cx('hgt-switch', p.twoColumn && 'is-on') })]),
+    els('button', { key: 't4', type: 'button', role: 'switch', 'aria-checked': pinsOn, className: 'hgt-row', onClick: () => m.setPref(pinsPref, !pinsOn) }, [el('span', { key: 'l' }, 'Pinned chats in the agent list'), el('span', { key: 'w', className: cx('hgt-switch', pinsOn && 'is-on') })]),
+    // The redesign has no sidebar tab strip to tuck away.
+    portal ? null : els('button', { key: 't3', type: 'button', role: 'switch', 'aria-checked': p.tuckTabs, className: 'hgt-row', onClick: () => m.setPref('tuckTabs', !p.tuckTabs) }, [el('span', { key: 'l' }, 'Open sidebar tabs from Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckTabs && 'is-on') })]),
+    portal ? els('button', { key: 't6', type: 'button', role: 'switch', 'aria-checked': p.agentsInRail, className: 'hgt-row', onClick: () => m.setPref('agentsInRail', !p.agentsInRail) }, [el('span', { key: 'l' }, 'Agents in the left menu'), el('span', { key: 'w', className: cx('hgt-switch', p.agentsInRail && 'is-on') })]) : null,
+    jsx(CompanionSettings, { key: 'fx', m, p }),
+    portal ? els('button', { key: 't7', type: 'button', role: 'switch', 'aria-checked': p.navInGoTo, className: 'hgt-row', onClick: () => m.setPref('navInGoTo', !p.navInGoTo) }, [el('span', { key: 'l' }, 'Move Chats, Agents, Market, Inbox into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.navInGoTo && 'is-on') })]) : null,
+    portal ? els('button', { key: 't5', type: 'button', role: 'switch', 'aria-checked': p.appsFromRail, className: 'hgt-row', onClick: () => m.setPref('appsFromRail', !p.appsFromRail) }, [el('span', { key: 'l' }, 'Move plugin pages into Apps'), el('span', { key: 'w', className: cx('hgt-switch', p.appsFromRail && 'is-on') })]) : null,
+    els('button', { key: 't2', type: 'button', role: 'switch', 'aria-checked': p.tuckNav, className: 'hgt-row', onClick: () => m.setPref('tuckNav', !p.tuckNav) }, [el('span', { key: 'l' }, 'Move Library, Routines, Connections into Go-To'), el('span', { key: 'w', className: cx('hgt-switch', p.tuckNav && 'is-on') })]),
+    el('button', { key: 'e', type: 'button', className: 'hgt-row', onClick: () => m.setEdit(true) }, 'Reorder agents and sections…'),
+    el('div', { key: 'y', className: 'hgt-sep' }),
+    el('button', { key: 'z', type: 'button', className: 'hgt-link hgt-center', onClick: () => m.resetView() }, 'Reset view to defaults')
+  ])
+}
+
+function focusDeckTitle(node) { node?.focus({ preventScroll: true }) }
+
+function deckPosition(ref) {
+  const pos = popAt(ref, true)
+  if (!pos) return undefined
+  const width = Math.min(300, window.innerWidth - 16)
+  return { ...pos, width, boxSizing: 'border-box', left: Math.max(8, Math.min(pos.left, window.innerWidth - width - 8)) }
 }
 
 // ── agent list ───────────────────────────────────────────────────────────────
@@ -1206,7 +1946,8 @@ function AgentColumn({ m, s, column, tools = false }) {
     column ? null : els('button', { key: 'back', type: 'button', className: 'hgt-back', 'data-hgt-back': '', onClick: () => m.back() }, [jsx(Icon, { key: 'i', name: 'back', size: 14 }), 'All agents']),
     els('div', { key: 'cs', className: cx('hgt-searchrow', tools && 'hgt-rel') }, [
       els('label', { key: 's', className: 'hgt-search' }, [jsx(Icon, { key: 'i', name: 'search', size: 14 }), el('input', { key: 'q', value: s.chatQuery, placeholder: tools ? 'Search chats' : `Search ${agent.name}’s chats`, 'aria-label': `Search ${agent.name}’s chats`, onChange: e => m.setChatQuery(e.target.value) })]),
-      el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: `Mark ${agent.name} read`, 'aria-label': `Mark ${agent.name} read`, onClick: () => m.markAgentRead(agent.key) }, jsx(Icon, { name: 'checks' })),
+      // Beside Search chats: Mark all read (this agent's chats, the list being searched).
+      el('button', { key: 'r', type: 'button', className: 'hgt-icon', title: tools ? 'Mark all read' : `Mark ${agent.name} read`, 'aria-label': tools ? `Mark all read: ${agent.name}’s chats` : `Mark ${agent.name} read`, onClick: () => m.markAgentRead(agent.key) }, jsx(Icon, { name: 'checks' })),
       tools ? jsx(ChatTools, { key: 't', m, s }) : null
     ]),
     els('div', { key: 'card', className: cx('hgt-card', onBot && 'is-on'), role: 'button', tabIndex: 0, title: agent.description || undefined, 'aria-label': `${agent.name} main chat`, 'aria-current': onBot ? 'true' : undefined, onClick: () => m.openBot(agent.key), onKeyDown: e => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), m.openBot(agent.key)) }, [
@@ -1537,6 +2278,9 @@ const CSS = `
 .hgt-icon:hover,.hgt-icon.is-open{background:var(--ui-control-hover-background,var(--ui-row-hover-background));color:var(--ui-text-primary)}
 .hgt-badge{position:absolute;top:0;right:-2px;min-width:15px;height:15px;padding:0 4px;border-radius:8px;background:var(--ui-red,#e5484d);color:#fff;font-size:9.5px;font-weight:700;line-height:15px;text-align:center}
 .hgt-dot{position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--ui-accent)}
+.hgt-goto{position:relative}
+.hgt-gotodot{top:5px;right:5px}
+.hgt-menudot{position:static;margin-left:auto;flex:none}
 .hgt-pop{position:absolute;top:calc(100% + 6px);z-index:40;min-width:230px;padding:6px;border-radius:12px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-elevated,var(--ui-bg-card,Canvas));box-shadow:0 12px 36px rgb(0 0 0 / .28)}
 .hgt-pop-left{left:0}
 .hgt-pop-right{right:0}
@@ -1560,7 +2304,7 @@ const CSS = `
 .hgt-menuitem.is-current{background:var(--ui-row-active-background,var(--ui-selection-background))}
 .hgt-appicon svg{width:16px;height:16px}
 .hgt-menuitem[disabled]:hover{background:none}
-.hgt-bellpop{left:10px;right:10px;top:calc(100% - 4px);max-width:340px;margin-left:auto}
+.hgt-reportspop{left:10px;right:10px;top:calc(100% - 4px);max-width:340px;margin-left:auto}
 .hgt-pophead{display:flex;align-items:center;padding:4px 6px 8px}
 .hgt-note{display:block;width:100%;text-align:left;padding:7px 22px 7px 8px;border-radius:7px;position:relative}
 .hgt-note:hover{background:var(--ui-row-hover-background)}
@@ -1574,7 +2318,8 @@ const CSS = `
 .hgt-search{flex:1;min-width:0;display:flex;align-items:center;gap:7px;padding:5px 9px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary,var(--ui-stroke-secondary));color:var(--ui-text-tertiary)}
 .hgt-search:focus-within{border-color:var(--ui-accent)}
 .hgt-search input{flex:1;min-width:0;width:100%;border:0;outline:0;background:none;color:var(--ui-text-primary);font:inherit}
-.hgt-filterpop{left:10px;right:10px;top:calc(100% - 2px)}
+.hgt-filterpop{left:10px;right:10px;top:calc(100% - 2px);max-height:min(72vh,560px);overflow-y:auto;overscroll-behavior:contain}
+.hgt-fxopts{margin:0 0 4px 5px;padding:0 0 2px 8px;border-left:2px solid var(--ui-stroke-tertiary,var(--ui-stroke-secondary))}
 .hgt-cap{font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-tertiary);margin:8px 2px 5px}
 .hgt-seg{display:flex;gap:2px;padding:2px;border-radius:8px;border:1px solid var(--ui-stroke-tertiary,var(--ui-stroke-secondary))}
 .hgt-seg button{flex:1;padding:4px 3px;border-radius:6px;font-size:11.5px;color:var(--ui-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1673,7 +2418,7 @@ export default {
   id: PLUGIN_ID,
   name: 'Agent Deck',
   description: 'Agent Deck, by Atlas Omnia: an agent-first sidebar with your agents, each agent’s main chat and chats, and Go-To and Apps menus.',
-  version: '0.3.9',
+  version: '0.4.0',
   defaultEnabled: true,
   register(ctx) {
     try {
@@ -1681,6 +2426,12 @@ export default {
     } catch {}
     const model = createModel(ctx)
     ctx.onDispose?.(() => model.dispose())
+    // The redesign's left-menu foot: its bell beside Search chats, Update and Settings in Go-To.
+    model.foot = createFoot()
+    ctx.onDispose?.(() => model.foot.dispose())
+    // The animated companion: off by default, see createCompanion.
+    const companion = createCompanion(ctx, model)
+    ctx.onDispose?.(() => companion.dispose())
     ctx.register({
       id: 'agents',
       area: 'panes',

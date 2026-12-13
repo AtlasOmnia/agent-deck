@@ -15,14 +15,15 @@ The agent list sits in the app's own left menu and is drawn in the redesign's st
 the menu holds just search, your pinned chats and the agents; Go-To and Apps head the chats column
 beside it. Folding the menu leaves the pinned chats as small titled chips and the agents' avatars.
 
-![Agent Deck in the redesigned interface: pinned chats and agents in the left menu, the selected agent's chats with Go-To and Apps on top, and the conversation](docs/images/overview-redesign.png)
+![Agent Deck with pinned chats, the coder agent’s conversations, toolbar notifications and Kestrel beside a reply](docs/images/overview-redesign.png)
 
-<sub>Screenshots show made-up sample agents and chats, rendered by the real plugin in a test
-copy of Hermes. "Example Plugin" is a stand-in page.</sub>
+Open **Apps → Agent Deck** to change the layout or turn on **Animated companion**. The companion is off by default. The bell beside **Search chats** shows unread notifications; the document-and-clock icon opens scheduled reports.
 
-| Go-To menu | Apps menu | Left menu folded |
-| --- | --- | --- |
-| <img src="docs/images/goto-redesign.png" alt="Go-To menu: All chats, Group chats, Inbox, Manage agents, Connections, Hermes Market, Library, Routines and Settings" width="250"> | <img src="docs/images/apps-redesign.png" alt="Apps menu: plugin pages, Add this page and Manage plugins" width="250"> | <img src="docs/images/folded-redesign.png" alt="The left menu folded: pinned chats as small titled chips above the agents' avatars" width="250"> |
+| Go-To | Apps | Agent Deck settings | Folded sidebar |
+| --- | --- | --- | --- |
+| <img src="docs/images/goto-redesign.png" alt="Go-To with Update available above Settings" width="230"> | <img src="docs/images/apps-redesign.png" alt="Apps with Agent Deck above the other plugin pages" width="230"> | <img src="docs/images/settings-redesign.png" alt="Agent Deck settings with Kestrel enabled, medium size, normal activity and sound off" width="230"> | <img src="docs/images/folded-redesign.png" alt="Folded agent sidebar beside the chat list and notification bell" width="230"> |
+
+<sub>These screenshots show the built plugin in a simulated Hermes redesign with sample agents, chats and notifications. The overview shows the optional Kestrel companion.</sub>
 
 ## Features
 
@@ -62,15 +63,37 @@ copy of Hermes. "Example Plugin" is a stand-in page.</sub>
 - **Apps menu** for plugins: every plugin page on the app's left menu moves into Apps on its own,
   with its icon (turn off *Move plugin pages into Apps* to keep them in the menu), plus pages you
   save with *Add this page*. *Manage plugins* opens the plugin list.
-- **Bell**: unread count from the scheduled-reports Inbox, with a quick list and
-  *Mark all read*.
-- **Mark all read** (double check) clears the new-activity dots.
+- **Beside Search chats**, in this order: **Mark all read** (double check; clears the agent's
+  new-activity dots), the app's own **Notifications** bell, **Scheduled reports** and **New chat**.
+  - *Notifications* is the bell from the foot of the app's left menu. It shows the app's unread
+    count, live, and only while it is above zero. Clicking it opens the app's own tray, beside the
+    chats column; Esc returns focus to the bell.
+  - *Scheduled reports* (a page with a clock) has its own unread count from the scheduled-reports
+    Inbox, a quick list, *Mark all read* and *Open Inbox*.
+- **Update and Settings in Go-To**: while the app offers an update, Go-To shows it just above
+  Settings, with the app's own label (*Update available*, then the download or restart steps), and a
+  dot on the Go-To button. Choosing it opens the app's Updates window, as the left menu's row does.
+  Go-To always has exactly one *Settings*.
+- **A tidier left-menu foot**: while those replacements are on screen, the foot's Notifications,
+  Update and Settings rows are hidden. The other foot rows stay. So does a Settings row that opens a
+  menu of its own, as some older builds have. The rows come back as soon as the replacements leave
+  the screen: on a page without the chats column, in a closed sheet on a small window, if the app
+  changes those rows, or when Agent Deck is turned off.
 - Optional: tuck Connections, Library and Routines out of the left menu into Go-To.
+- **Animated companion** (off by default): turn on *Animated companion* in **Apps → Agent Deck** or the filter menu for an
+  original winged, armored flyer. It perches by the composer while you type, fires a bolt when you
+  send, patrols while the agent thinks, follows the reply as it streams, and celebrates (or
+  droops on an error) when the reply ends. Choose the character (Kestrel or Aurora), size, activity
+  (Subtle, Normal, Cinematic) and optional quiet sound effects. When it rests it keeps off the
+  newest reply, your newest prompt and the composer (in a narrow window filled by the reply it
+  tucks against the right edge). It never takes clicks or focus, pauses in hidden windows, follows
+  *Reduce motion*, and leaves nothing running when turned off.
 
 ## Requirements
 
-- Hermes Desktop with the redesigned interface. Tested with a Hermes build from December 2026
-  (`28e99c8`); older redesign builds did not show plugin panes. For the classic interface use
+- Hermes Desktop with the redesigned interface. Earlier versions of Agent Deck were tested with
+  Hermes `28e99c8`. The 0.4.0 companion and navigation changes were tested in an isolated browser
+  with simulated chat events, not in a live desktop session. For the classic interface use
   [Hermes Go-To](https://github.com/AtlasOmnia/hermes-goto).
 - Agent Deck's chats column takes the place of the app's own chat list. Cmd+B
   (or *Hide chats*) folds it away. The SDK has no supported way to add to the app's left menu, so
@@ -121,6 +144,13 @@ switching keeps your saved settings.
   changes with the chat titles) are kept in the plugin's own local storage on this machine.
 - It reads the left menu's plugin buttons (their labels and icons) to list them in
   Apps, and hides them from the menu while *Move plugin pages into Apps* is on.
+- From the left menu's foot it reads the Notifications bell's label, unread count and open state,
+  and the Update row's label. Clicking the replacements presses the app's own buttons. Agent Deck
+  never moves or edits those rows; it hides them with a page style that goes away with the plugin.
+- The animated companion, while on, uses only chat event types, session and turn ids, reply status
+  and where the composer, the newest prompt and the newest reply sit on screen. It never reads
+  message or draft text and makes no requests. Its sounds are synthesized locally, and only when you
+  turn sound on.
 
 ## For plugin authors: list your pages in Apps
 
@@ -129,17 +159,48 @@ A page you register with a `sidebar.nav` button shows up in Apps by itself, with
 ## Develop
 
 ```sh
-npm test          # unit tests for src/core.mjs (Node 20+)
+npm test          # unit tests (Node 20.6+; module stubs use module.registerHooks, else module.register)
 npm run build     # writes desktop/plugin.js from src/
 npm run demo      # serves demo/ at http://127.0.0.1:4317/demo/ with sample data
+npm run smoke:flight  # browser smoke of the built companion and navigation (needs Chrome and a local React)
 ```
 
 `demo/` renders the built plugin outside Hermes with a stand-in SDK and sample agents, in the
 classic layout (`?theme=dark`, `?density=detailed`, `?columns=2`). It is only for quick checks and is
 not part of the plugin.
 
+`npm run smoke:flight` loads the built `desktop/plugin.js` into `demo/flight.html`, a fixture chat
+page that uses the app's composer and thread slot names. It runs in a headless Chrome with a
+temporary profile and no network beyond 127.0.0.1. It drives the page with real keys, clicks and
+scrolls plus synthetic chat events. It checks the settings, the default-off state, the guards
+against other chats and replays, the hidden tab, reduced motion, a narrow window, navigation,
+disable, reset, unload and reload. It checks that the resting flyer keeps off the newest reply,
+prompt and composer at 1280×800, 900×700 and 420×760 (also after scrolling, and with the edge
+retreat when a reply fills the narrow view), and that the send bolt and the completion roll show in
+real frames. It compares frame pacing and input lag with the companion off, on, then off. Screenshots, motion sheets and `results.json` go to
+`$TMPDIR/agent-deck-flight-smoke-*` (or `--out DIR`). React comes from a local install: pass
+`--react-from DIR` (a folder where `react` and `react-dom` resolve). By default it uses Hermes
+Desktop's checkout under `~/.hermes`, read-only. Use `--chrome PATH` for another browser, or `--serve`
+to only serve the fixture page. This is a fixture, not the Hermes plugin loader or a live chat.
+
+The same run then loads the plugin into `demo/nav.html`, a stand-in for the redesigned shell. Its
+left-menu foot copies the DOM of the app's Notifications, Update and Settings rows, and the tray
+opens and closes like the app's. The checks cover:
+- the order beside Search chats, and the Notifications count going 2, then 0 when the tray opens,
+  then positive again;
+- real clicks on every control (each opens only its own thing), Tab, Enter and Esc;
+- Update appearing, changing label and going in Go-To, and exactly one Settings;
+- app and Agent Deck re-renders, a Settings row with its own menu;
+- page routes, the folded menu, 900×700 and 420×760 (sheet closed and open);
+- a changed foot, unload and reload.
+
+Results go to `nav/` in the same evidence folder. `--only nav` or `--only flight` runs one part.
+This is also a fixture: the real app's rows were read from its source, not driven.
+
 `src/core.mjs` is pure state logic with no imports. `src/app.mjs` holds the views and data adapter.
-The build inlines core into one file, because the Desktop loader allows only the SDK and React as imports.
+`src/flight.mjs` (motion) and `src/flyer.mjs` (the drawn character) are the animated companion.
+The build inlines all of them into one file, flight and flyer as isolated namespaces, because the
+Desktop loader allows only the SDK and React as imports.
 Commit the rebuilt `desktop/plugin.js` with any source change; CI checks that it matches.
 
 ## License

@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en" data-shell="portal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Deck navigation smoke (fixture)</title>
+<!-- FIXTURE, not Hermes: the built desktop/plugin.js in a stand-in for the redesigned shell. The left
+     menu's foot copies the DOM contract of the app's own rows (simplified-global-nav.tsx,
+     notification-tray.tsx, portal-update-row.tsx, portal-settings-menu.tsx): the same slots,
+     attributes and popover-trigger states, a tray that hangs off its trigger like a Radix popover
+     (side right, align end) and closes on a press outside or Esc. Plain DOM stands in for React: a
+     re-render updates nodes in place, remount() replaces them. Served by scripts/smoke-flight.mjs
+     with React from a local copy under /__vendor/ (no network). -->
+<script type="importmap">
+{ "imports": {
+  "react": "/__vendor/react.mjs",
+  "react/jsx-runtime": "/__vendor/react-jsx-runtime.mjs",
+  "react-dom/client": "/__vendor/react-dom-client.mjs",
+  "@hermes/plugin-sdk": "./nav-sdk-stub.mjs"
+} }
+</script>
+<script>
+(() => {
+  const probe = (window.__probe = { errors: [] })
+  window.addEventListener('error', e => probe.errors.push(String(e.message || e)))
+  window.addEventListener('unhandledrejection', e => probe.errors.push('unhandled rejection: ' + String(e.reason)))
+})()
+</script>
+<style>
+  :root {
+    --ui-text-primary: #e6edf3; --ui-text-secondary: #b4bcc4; --ui-text-tertiary: #8b949e;
+    --ui-accent: #2ea043; --ui-stroke-secondary: #30363d; --ui-stroke-tertiary: #262c34;
+    --ui-row-hover-background: #1b2027; --ui-row-active-background: #222a33; --ui-red: #f85149;
+    --ui-bg-elevated: #1c2128;
+    --portal-sidebar-action: #1b2027; --portal-sidebar-press: #262c34; --portal-sidebar-hover: #1b2027;
+    --portal-text-secondary: #b4bcc4; --portal-text-primary: #e6edf3; --portal-text-quaternary: #7d8590;
+    --portal-sidebar-action-rim: #30363d; --portal-text-brand: #58a6ff; --portal-surface-elevated: #1c2128;
+    color-scheme: dark;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { display: flex; background: #0d1117; color: var(--ui-text-primary); font: 13px -apple-system, "Segoe UI", system-ui, sans-serif; }
+  button { font: inherit; color: inherit; }
+  /* The left menu. Its transform makes it the containing block of fixed descendants, as an animated
+     sidebar can be, so laying the app's bell over Agent Deck's must correct for it. */
+  [data-slot=global-nav] { flex: none; width: 232px; height: 100%; display: flex; flex-direction: column; gap: 4px; padding: 8px 6px; box-sizing: border-box; background: #11151b; border-right: 1px solid #262c34; transform: translateX(0); }
+  [data-slot=global-nav][data-collapsed=true] { width: 64px; }
+  [data-slot=global-nav][data-collapsed=true] .portal-nav-row-label { display: none; }
+  .portal-nav-header { height: 30px; display: flex; align-items: center; padding: 0 6px; font-weight: 600; }
+  .portal-rail-group { display: flex; flex-direction: column; gap: 2px; }
+  .portal-rail-foot { margin-top: auto; padding-top: 6px; border-top: 1px solid #262c34; }
+  .portal-nav-row { position: relative; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border: 0; border-radius: 8px; background: none; text-align: left; cursor: pointer; }
+  .portal-nav-row:hover { background: #1b2027; }
+  .portal-nav-row-icon { position: relative; width: 16px; text-align: center; }
+  [data-slot=rail-alert] { position: absolute; top: -2px; right: -4px; width: 6px; height: 6px; border-radius: 50%; background: #58a6ff; }
+  .portal-nav-row-count { margin-left: auto; min-width: 18px; padding: 0 5px; border-radius: 9px; background: #58a6ff; color: #fff; font-size: 11px; text-align: center; }
+  #side { flex: none; width: 300px; height: 100%; background: #12161c; border-right: 1px solid #262c34; }
+  #main { flex: 1; min-width: 0; padding: 18px 22px; }
+  #main h1 { margin: 0 0 8px; font-size: 14px; }
+  #titlebar { display: none; }
+  .tray { position: fixed; z-index: 50; width: 280px; padding: 8px; border-radius: 10px; background: #1c2128; box-shadow: 0 12px 36px rgb(0 0 0 / .45), inset 0 0 0 1px #30363d; outline: none; }
+  .tray[data-state=closed] { opacity: .4; }
+  .tray h2 { margin: 2px 4px 8px; font-size: 13px; }
+  .tray ul { margin: 0; padding: 0; list-style: none; }
+  .tray li button { width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: none; text-align: left; }
+  .tray li button:focus-visible, .tray li button:hover { background: #262c34; }
+  .menu { position: fixed; z-index: 50; padding: 6px; border-radius: 10px; background: #1c2128; box-shadow: inset 0 0 0 1px #30363d; }
+  .menu button { display: block; width: 100%; padding: 6px 10px; border: 0; background: none; text-align: left; }
+  #updates { position: fixed; inset: 20% 30%; z-index: 70; padding: 18px; border-radius: 12px; background: #1c2128; box-shadow: 0 0 0 1px #30363d; }
+  /* Below wide the redesign's sidebars are sheets (shell-sheet.ts): closed sheets are not shown. */
+  body.medium [data-slot=global-nav] { width: 64px; }
+  body.medium .portal-nav-row-label { display: none; }
+  /* Compact (portal-shell.css): the rail is hidden unless a sheet is open, and rides along with the
+     chat sheet (data-portal-sheet=sessions|page|nav), fixed at the left edge. */
+  body.compact [data-slot=global-nav] { position: fixed; inset: 0 auto 0 0; z-index: 40; width: 64px; display: none; }
+  body.compact .portal-nav-row-label { display: none; }
+  body.compact.nav-open [data-slot=global-nav], body.compact.sessions-open [data-slot=global-nav] { display: flex; }
+  body.compact #side { position: fixed; inset: 0 auto 0 64px; z-index: 40; width: min(300px, calc(100vw - 64px)); display: none; }
+  body.compact.sessions-open #side { display: block; }
+  /* A page route takes the chat sidebar off screen without unmounting it (store-route-collapse.ts). */
+  body.page #side { display: none !important; }
+</style>
+</head>
+<body>
+<!-- One React root for the whole shell, as in the app: the agent list Agent Deck moves into the left
+     menu keeps its events, and the plugin's panes render inside the shell's own tree. -->
+<div id="app" style="display: contents"></div>
+<script type="module">
+import { createRoot } from 'react-dom/client'
+import { jsx, jsxs } from 'react/jsx-runtime'
+import { useSyncExternalStore } from 'react'
+import { calls } from '@hermes/plugin-sdk'
+import { seedPrefs } from './fixtures.mjs'
+
+const probe = window.__probe
+
+// Contributions the plugin registered, by area (what the loader hands the app's slots).
+const slots = { list: [], subs: new Set() }
+const slotsChanged = () => slots.subs.forEach(f => f())
+const useSlots = () => useSyncExternalStore(f => (slots.subs.add(f), () => slots.subs.delete(f)), () => slots.list)
+function Shell() {
+  const list = useSlots()
+  const part = area => list.filter(c => c.area === area).map(c => jsx('div', { style: { display: 'contents' }, children: c.render() }, c.key))
+  return jsxs('div', { style: { display: 'contents' }, children: [
+    jsxs('nav', { 'data-slot': 'global-nav', className: 'portal-rail portal-global-nav', 'data-collapsed': 'false', 'aria-label': 'Hermes', children: [
+      jsx('div', { className: 'portal-nav-header', 'data-slot': 'global-nav-header', children: 'Hermes Agent' }),
+      jsxs('div', { className: 'portal-rail-group', 'data-slot': 'rail-core', children: [
+        jsx('button', { type: 'button', className: 'portal-nav-row', 'data-nav-spot': 'chat', 'aria-current': 'page', children: 'Chats' }),
+        jsx('button', { type: 'button', className: 'portal-nav-row', 'data-nav-spot': 'agents', children: 'Agents' })
+      ] }),
+      jsx('div', { className: 'portal-rail-divider', 'data-slot': 'rail-divider', role: 'separator' }),
+      jsx('div', { className: 'portal-rail-group portal-rail-plugins', 'data-slot': 'rail-plugins', children: jsx('button', { type: 'button', className: 'portal-nav-row', 'aria-label': 'Agent Deck', children: 'Agent Deck' }) }),
+      // The foot's rows are plain DOM below (React leaves an element without React children alone).
+      jsx('div', { className: 'portal-rail-group portal-rail-foot', id: 'foot' })
+    ] }, 'nav'),
+    jsx('div', { id: 'side', children: part('panes') }, 'side'),
+    jsx('div', { id: 'main', children: [jsx('h1', { children: 'Hermes · fixture stage' }, 'h'), jsx('div', { id: 'route' }, 'r')] }, 'main'),
+    jsx('div', { id: 'titlebar', children: part('titleBar.left') }, 'titlebar')
+  ] })
+}
+createRoot(document.getElementById('app')).render(jsx(Shell, {}))
+while (!document.getElementById('foot')) await new Promise(r => setTimeout(r, 10))
+const foot = document.getElementById('foot')
+
+// ── the app's foot rows, as the redesign renders them ──
+const H = { listed: [], unseen: new Set(), seq: 0, open: false, update: null, settingsMenu: false, contract: true, tips: { bell: 'closed', settings: 'closed' }, clicks: { bell: 0, update: 0, settings: 0, signIn: 0, settingsMenu: 0 }, trayOpens: 0 }
+const UPDATE_LABELS = { available: 'Update available', installing: 'Downloading update…', ready: 'Restart to update' }
+let nodes = null
+let tray = null
+let menu = null
+const mk = (tag, attrs = {}, text) => {
+  const n = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v)
+  if (text != null) n.textContent = text
+  return n
+}
+const setAttr = (n, k, v) => (v == null ? n.removeAttribute(k) : n.getAttribute(k) !== String(v) && n.setAttribute(k, v))
+// The app wraps each foot row in its Tip (Radix Tooltip). The tooltip trigger's data-state ("closed",
+// "delayed-open" while its tip shows) is the one the row carries, menu or not, tray open or not.
+function tip(n, row) {
+  const to = state => () => {
+    H.tips[row] = state
+    paint()
+  }
+  n.addEventListener('pointerenter', to('delayed-open'))
+  n.addEventListener('focus', to('delayed-open'))
+  n.addEventListener('pointerleave', to('closed'))
+  n.addEventListener('blur', to('closed'))
+}
+
+function build() {
+  foot.replaceChildren()
+  const bell = mk('button', { type: 'button', class: 'portal-nav-row', 'aria-label': 'Notifications', 'aria-haspopup': 'dialog' })
+  const bellIcon = mk('span', { 'aria-hidden': 'true', class: 'portal-nav-row-icon' }, '♪')
+  bell.append(bellIcon, mk('span', { class: 'portal-nav-row-label' }, 'Notifications'))
+  tip(bell, 'bell')
+  bell.addEventListener('click', () => {
+    H.clicks.bell++
+    setOpen(!H.open)
+  })
+  const signIn = mk('button', { type: 'button', class: 'portal-nav-row', 'data-slot': 'free-tier-sign-in' })
+  signIn.append(mk('span', { 'aria-hidden': 'true', class: 'portal-nav-row-icon' }, '→'), mk('span', { class: 'portal-nav-row-label' }, 'Sign in'))
+  signIn.addEventListener('click', () => H.clicks.signIn++)
+  const settings = mk('button', { type: 'button', class: 'portal-nav-row', 'aria-label': 'Settings' })
+  settings.append(mk('span', { 'aria-hidden': 'true', class: 'portal-nav-row-icon' }, '⚙'), mk('span', { class: 'portal-nav-row-label' }, 'Settings'))
+  tip(settings, 'settings')
+  settings.addEventListener('click', () => {
+    if (H.settingsMenu) return toggleSettingsMenu()
+    H.clicks.settings++
+    const here = location.hash.replace(/^#/, '')
+    if (here !== '/settings') location.hash = '/settings'
+  })
+  nodes = { bell, bellIcon, signIn, settings, update: null, count: null, alert: null }
+  paint()
+}
+
+// A React re-render: the same nodes, updated in place.
+function paint() {
+  if (!nodes) return
+  const { bell, bellIcon, signIn, settings } = nodes
+  setAttr(bell, 'data-nav-spot', H.contract ? 'notifications' : 'notifications-tray-v2')
+  setAttr(bell, 'aria-expanded', String(H.open))
+  setAttr(bell, 'data-state', H.tips.bell)
+  setAttr(bell, 'aria-description', H.unseen.size ? 'New notifications' : null)
+  if (H.unseen.size && !nodes.alert) bellIcon.append((nodes.alert = mk('span', { 'aria-hidden': 'true', 'data-slot': 'rail-alert', 'data-tone': 'news' })))
+  if (!H.unseen.size && nodes.alert) (nodes.alert.remove(), (nodes.alert = null))
+  if (H.unseen.size) {
+    if (!nodes.count) bell.append((nodes.count = mk('span', { 'aria-hidden': 'true', class: 'portal-nav-row-count', 'data-slot': 'nav-unread-count' })))
+    if (nodes.count.textContent !== String(H.unseen.size)) nodes.count.textContent = String(H.unseen.size)
+  } else if (nodes.count) (nodes.count.remove(), (nodes.count = null))
+  if (H.update && !nodes.update) {
+    nodes.update = mk('button', { type: 'button', class: 'portal-nav-row' })
+    nodes.update.append(mk('span', { 'aria-hidden': 'true', class: 'portal-nav-row-icon' }, '↓'), mk('span', { class: 'portal-nav-row-label' }))
+    nodes.update.addEventListener('click', () => {
+      H.clicks.update++
+      openUpdates()
+    })
+  }
+  if (!H.update && nodes.update) (nodes.update.remove(), (nodes.update = null))
+  if (nodes.update) {
+    const label = UPDATE_LABELS[H.update]
+    setAttr(nodes.update, 'data-slot', H.contract ? 'global-nav-update' : 'global-nav-update-v2')
+    setAttr(nodes.update, 'data-phase', H.update)
+    setAttr(nodes.update, 'aria-label', label)
+    nodes.update.lastChild.textContent = label
+  }
+  setAttr(settings, 'data-slot', H.contract ? 'global-nav-settings' : 'global-nav-settings-v2')
+  setAttr(settings, 'aria-haspopup', H.settingsMenu ? 'menu' : null)
+  setAttr(settings, 'aria-expanded', H.settingsMenu ? String(Boolean(menu)) : null)
+  setAttr(settings, 'data-state', H.tips.settings)
+  setAttr(settings, 'aria-current', location.hash.replace(/^#/, '') === '/settings' ? 'page' : null)
+  // The foot's order: footer (bell, sign-in), then Update, then Settings.
+  const want = [bell, signIn, nodes.update, settings].filter(Boolean)
+  if (want.some((n, i) => foot.children[i] !== n) || foot.children.length !== want.length) foot.replaceChildren(...want)
+  if (tray) placeTray()
+}
+
+// Radix popover, side right, align end, collision padding 8: hangs off the trigger's box.
+function placeTray() {
+  const r = nodes.bell.getBoundingClientRect()
+  const w = tray.offsetWidth, h = tray.offsetHeight
+  let left = r.right
+  if (left + w > innerWidth - 8) left = Math.max(8, r.left - w)
+  let top = r.bottom - h
+  top = Math.max(8, Math.min(top, innerHeight - 8 - h))
+  tray.style.left = `${Math.round(left)}px`
+  tray.style.top = `${Math.round(top)}px`
+  tray.dataset.anchor = JSON.stringify({ left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) })
+}
+function setOpen(open) {
+  if (open === H.open) return
+  H.open = open
+  if (open) {
+    H.trayOpens++
+    // Opening marks everything seen (notificationTray.markAllSeen): the count goes.
+    H.unseen.clear()
+    tray?.remove()
+    tray = mk('div', { 'data-slot': 'notification-tray', role: 'dialog', 'aria-label': 'Notifications', tabindex: '-1', class: 'tray', 'data-state': 'open' })
+    tray.append(mk('h2', {}, 'Notifications'))
+    const ul = mk('ul')
+    for (const it of H.listed) {
+      const li = mk('li')
+      li.append(mk('button', { type: 'button' }, it.title))
+      ul.append(li)
+    }
+    if (!H.listed.length) tray.append(mk('p', {}, 'Nothing new.'))
+    tray.append(ul)
+    document.body.append(tray)
+    placeTray()
+    tray.focus({ preventScroll: true })
+  } else if (tray) {
+    // Presence: the content stays mounted through its exit animation, focus still inside.
+    const t = tray
+    t.dataset.state = 'closed'
+    setTimeout(() => {
+      t.remove()
+      if (tray === t) tray = null
+    }, 150)
+  }
+  paint()
+}
+document.addEventListener('pointerdown', e => {
+  if (H.open && tray && !tray.contains(e.target) && !nodes.bell.contains(e.target)) setOpen(false)
+  if (menu && !menu.contains(e.target) && !nodes.settings.contains(e.target)) closeSettingsMenu()
+})
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return
+  if (H.open) {
+    setOpen(false)
+    // Radix returns focus to the trigger (a hidden one cannot take it).
+    nodes.bell.focus()
+  }
+  if (menu) closeSettingsMenu()
+})
+new MutationObserver(() => tray && H.open && placeTray()).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-hgt-foot'] })
+addEventListener('resize', () => tray && H.open && placeTray())
+
+function toggleSettingsMenu() {
+  if (menu) return closeSettingsMenu()
+  H.clicks.settingsMenu++
+  const r = nodes.settings.getBoundingClientRect()
+  menu = mk('div', { role: 'menu', class: 'menu', 'data-fixture-settings-menu': '' })
+  for (const label of ['Search settings', 'Command Center', 'Open Settings']) menu.append(mk('button', { type: 'button', role: 'menuitem' }, label))
+  menu.style.left = `${Math.round(r.right + 4)}px`
+  menu.style.bottom = `${Math.round(innerHeight - r.bottom)}px`
+  document.body.append(menu)
+  paint()
+}
+function closeSettingsMenu() {
+  menu?.remove()
+  menu = null
+  paint()
+}
+function openUpdates() {
+  document.getElementById('updates')?.remove()
+  const box = mk('div', { id: 'updates', role: 'dialog', 'aria-label': 'Updates' })
+  box.append(mk('h2', {}, `Updates (fixture): ${UPDATE_LABELS[H.update] || 'none'}`), mk('p', {}, 'No update is downloaded or installed here.'))
+  const close = mk('button', { type: 'button' }, 'Close')
+  close.addEventListener('click', () => box.remove())
+  box.append(close)
+  document.body.append(box)
+}
+
+// Page routes take the chat sidebar off screen (the redesign shows no chat sidebar beside a page).
+const route = () => location.hash.replace(/^#/, '') || '/'
+function onRoute() {
+  const r = route()
+  document.body.classList.toggle('page', r !== '/' && !r.startsWith('/agent-deck'))
+  document.getElementById('route').textContent = `Route: ${r}`
+  paint()
+}
+addEventListener('hashchange', onRoute)
+
+// ── one plugin incarnation, as the Hermes loader gives register() and takes back on unload ──
+const store = new Map([['prefs.v1', seedPrefs()], ['fronted.v1', true]])
+let live = null
+let generation = 0
+async function load() {
+  if (live) unload()
+  const mod = await import(`../desktop/plugin.js${generation ? `?generation=${generation}` : ''}`)
+  generation++
+  const disposers = []
+  const mine = []
+  let seqKey = 0
+  const mount = c => {
+    const entry = { area: c.area, render: c.render, key: `${generation}:${c.id}:${++seqKey}` }
+    slots.list = [...slots.list, entry]
+    mine.push(entry)
+    slotsChanged()
+    return () => {
+      slots.list = slots.list.filter(e => e !== entry)
+      slotsChanged()
+    }
+  }
+  const ctx = {
+    storage: { get: (k, d) => (store.has(k) ? structuredClone(store.get(k)) : d), set: (k, v) => store.set(k, structuredClone(v)) },
+    register(c) {
+      if (c.area === 'panes' && c.id === 'agents') return mount(c)
+      if (c.area === 'titleBar.left' && typeof c.render === 'function') return mount(c)
+      return () => {}
+    },
+    onEvent: () => () => {},
+    onDispose(fn) {
+      disposers.push(fn)
+    }
+  }
+  mod.default.register(ctx)
+  live = { disposers, mine }
+}
+function unload() {
+  if (!live) return
+  for (const fn of live.disposers.splice(0).reverse()) {
+    try {
+      fn()
+    } catch (e) {
+      probe.errors.push('dispose: ' + String(e))
+    }
+  }
+  // The loader drops every contribution of the unloaded incarnation.
+  slots.list = slots.list.filter(e => !live.mine.includes(e))
+  slotsChanged()
+  live = null
+}
+
+const box = n => {
+  if (!n || !n.isConnected) return null
+  const r = n.getBoundingClientRect()
+  return { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+}
+const rowState = n => {
+  if (!n || !n.isConnected) return null
+  const cs = getComputedStyle(n)
+  return { ...box(n), display: cs.display, visibility: cs.visibility, position: cs.position, pointerEvents: cs.pointerEvents, inFoot: foot.contains(n), dataState: n.getAttribute('data-state'), haspopup: n.getAttribute('aria-haspopup'), expanded: n.getAttribute('aria-expanded') }
+}
+window.__nav = {
+  H,
+  calls,
+  load,
+  unload,
+  notify(title = `Notice ${H.seq + 1}`) {
+    const id = `n${++H.seq}`
+    H.listed.unshift({ id, title })
+    H.unseen.add(id)
+    paint()
+    return H.unseen.size
+  },
+  setUpdate(phase) {
+    H.update = phase || null
+    paint()
+  },
+  // A tooltip showing or hiding on a row (as a hover would), without moving the pointer.
+  setTip(row, state) {
+    H.tips[row] = state
+    paint()
+  },
+  setSettingsMenu(on) {
+    H.settingsMenu = Boolean(on)
+    paint()
+  },
+  setContract(on) {
+    H.contract = Boolean(on)
+    paint()
+  },
+  setCollapsed(on) {
+    document.querySelector('[data-slot=global-nav]').dataset.collapsed = on ? 'true' : 'false'
+  },
+  setLayout(kind, { nav = false, sessions = true } = {}) {
+    // Below wide the rail is its folded strip (simplified-global-nav.tsx: collapsed on compact).
+    document.querySelector('[data-slot=global-nav]').dataset.collapsed = kind === 'wide' ? 'false' : 'true'
+    document.body.classList.toggle('medium', kind === 'medium')
+    document.body.classList.toggle('compact', kind === 'compact')
+    document.body.classList.toggle('nav-open', kind === 'compact' && nav)
+    document.body.classList.toggle('sessions-open', kind === 'compact' && sessions)
+  },
+  // A React remount of the whole foot: new nodes, same state.
+  remount: build,
+  closeUpdates: () => document.getElementById('updates')?.remove(),
+  state() {
+    const html = document.documentElement
+    const vars = Object.fromEntries(['--hgt-bell-l', '--hgt-bell-t', '--hgt-bell-w', '--hgt-bell-h'].map(v => [v, html.style.getPropertyValue(v)]))
+    return {
+      tokens: html.dataset.hgtFoot ?? null,
+      vars,
+      styles: document.querySelectorAll('style[data-hgt]').length,
+      bell: rowState(nodes.bell),
+      signIn: rowState(nodes.signIn),
+      update: rowState(nodes.update),
+      settings: rowState(nodes.settings),
+      open: H.open,
+      unseen: H.unseen.size,
+      tray: tray ? { ...box(tray), state: tray.dataset.state, anchor: JSON.parse(tray.dataset.anchor || 'null') } : null,
+      active: document.activeElement === document.body ? 'body' : document.activeElement?.closest?.('[data-slot=notification-tray]') ? 'tray' : document.activeElement?.getAttribute?.('aria-label') || document.activeElement?.tagName || null,
+      route: route(),
+      clicks: { ...H.clicks },
+      trayOpens: H.trayOpens,
+      settingsMenuOpen: Boolean(menu),
+      updatesOpen: Boolean(document.getElementById('updates')),
+      plugin: Boolean(live),
+      railList: Boolean(document.querySelector('[data-slot=global-nav] > .hgt-rail'))
+    }
+  }
+}
+
+build()
+__nav.notify('Weekly summary is ready')
+__nav.notify('A routine needs attention')
+onRoute()
+await load()
+window.__navReady = true
+</script>
+</body>
+</html>
